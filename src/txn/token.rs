@@ -1,6 +1,4 @@
-use std::str::FromStr;
-
-use pathlink::Link;
+use pathlink::PathBuf;
 use tc_ir::TxnId;
 
 pub(crate) struct ProtocolSnapshot {
@@ -17,8 +15,10 @@ pub(crate) fn protocol_snapshot(
     txn_id: TxnId,
     token: &crate::auth::SignedToken,
 ) -> tc_error::TCResult<ProtocolSnapshot> {
-    let txn_link = Link::from_str(&crate::uri::transaction_path(txn_id))
+    let txn_path = crate::uri::transaction_path(txn_id)
+        .parse::<PathBuf>()
         .map_err(|_| tc_error::TCError::bad_request("invalid transaction claim"))?;
+
     let mut snapshot = ProtocolSnapshot {
         owner: None,
         coordinator: None,
@@ -32,9 +32,9 @@ pub(crate) fn protocol_snapshot(
     let chain = token.claims().iter().collect::<Vec<_>>();
 
     for (host, actor, claims) in chain.into_iter().rev() {
-        let claims = crate::auth::claims_from_wire(claims.clone());
         let was_locked = snapshot.locked;
-        for claim in claims.iter().filter(|claim| claim.link == txn_link) {
+        if let Some(&mask) = claims.get(&txn_path) {
+            let mask = umask::Mode::from(mask);
             let principal = (host.to_string(), actor.to_string());
             if was_locked {
                 return Err(tc_error::TCError::bad_request(
@@ -42,13 +42,13 @@ pub(crate) fn protocol_snapshot(
                 ));
             }
 
-            if claim.mask == umask::USER_EXEC {
+            if mask == umask::USER_EXEC {
                 if snapshot.owner.replace(principal.clone()).is_some() {
                     return Err(tc_error::TCError::bad_request(
                         "token contains multiple transaction owners",
                     ));
                 }
-            } else if claim.mask == umask::USER_READ {
+            } else if mask == umask::USER_READ {
                 if snapshot.owner.is_none() {
                     return Err(tc_error::TCError::bad_request(
                         "read-only delegation precedes ownership",
@@ -56,9 +56,7 @@ pub(crate) fn protocol_snapshot(
                 }
 
                 snapshot.read_only = true;
-            } else if claim.mask == umask::USER_WRITE
-                || claim.mask == umask::USER_READ | umask::USER_WRITE
-            {
+            } else if mask == umask::USER_WRITE || mask == umask::USER_READ | umask::USER_WRITE {
                 if snapshot.owner.as_ref() != Some(&principal) {
                     return Err(tc_error::TCError::bad_request(
                         "transaction lock does not match its owner",
@@ -70,7 +68,7 @@ pub(crate) fn protocol_snapshot(
                     ));
                 }
                 snapshot.locked = true;
-                snapshot.decision = Some(if claim.mask == umask::USER_WRITE {
+                snapshot.decision = Some(if mask == umask::USER_WRITE {
                     super::TransactionOutcome::Commit
                 } else {
                     super::TransactionOutcome::Rollback
@@ -84,20 +82,17 @@ pub(crate) fn protocol_snapshot(
 
         let mut segment_leaders = Vec::new();
         let segment_len = claims.len();
-        for claim in claims.into_iter().filter(|claim| claim.link != txn_link) {
-            if claim
-                .link
-                .to_string()
-                .starts_with(crate::uri::HOST_TXN_PREFIX)
-            {
+        for (path, &mask) in claims.iter().filter(|(path, _)| *path != &txn_path) {
+            let mask = umask::Mode::from(mask);
+            if path.len() > 2 && path[0].as_str() == "host" && path[1].as_str() == "txn" {
                 return Err(tc_error::TCError::bad_request(
                     "token contains a claim for another transaction",
                 ));
             } else if was_locked {
                 // Post-lock grants describe this decision branch, never new work.
-                let outcome = if claim.mask == umask::USER_WRITE {
+                let outcome = if mask == umask::USER_WRITE {
                     super::TransactionOutcome::Commit
-                } else if claim.mask == umask::USER_READ {
+                } else if mask == umask::USER_READ {
                     super::TransactionOutcome::Rollback
                 } else {
                     return Err(tc_error::TCError::bad_request(
@@ -105,7 +100,7 @@ pub(crate) fn protocol_snapshot(
                     ));
                 };
 
-                if segment_len != 1 || claim.link.host().is_some() {
+                if segment_len != 1 {
                     return Err(tc_error::TCError::bad_request(
                         "ambiguous decision ancestry",
                     ));
@@ -121,7 +116,7 @@ pub(crate) fn protocol_snapshot(
                     ));
                 }
 
-                let path = claim.link.path().clone();
+                let path = path.clone();
                 let principal = (host.to_string(), actor.to_string());
                 if snapshot
                     .leaders
@@ -136,7 +131,7 @@ pub(crate) fn protocol_snapshot(
                 if !snapshot.visited.insert((principal.0, principal.1, path)) {
                     return Err(tc_error::TCError::bad_request("repeated decision ancestor"));
                 }
-            } else if claim.mask == umask::USER_EXEC {
+            } else if mask == umask::USER_EXEC {
                 if snapshot.locked {
                     return Err(tc_error::TCError::bad_request(
                         "leadership cannot accompany a transaction lock",
@@ -148,7 +143,8 @@ pub(crate) fn protocol_snapshot(
                         "resource leadership precedes transaction ownership",
                     ));
                 }
-                let path = claim.link.path().clone();
+
+                let path = path.clone();
                 let leader = (host.to_string(), actor.to_string());
                 if snapshot
                     .leaders

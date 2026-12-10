@@ -1,4 +1,4 @@
-use destream::{EncodeMap, de, en};
+use destream::{de, en};
 use pathlink::Link;
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
@@ -27,7 +27,7 @@ pub fn wasm_installation(bytes: std::sync::Arc<[u8]>) -> TCResult<crate::State> 
     }
 
     Ok(crate::State::from(vec![
-        crate::State::from(crate::State::None),
+        crate::State::default(),
         crate::State::from(tc_value::Value::from(bytes)),
     ]))
 }
@@ -50,11 +50,10 @@ impl de::FromStream for Definition {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let identity = map
-                    .next_key::<String>(())
+                    .next_key::<Link>(())
                     .await?
-                    .ok_or_else(|| de::Error::custom("empty application definition"))?
-                    .parse()
-                    .map_err(de::Error::custom)?;
+                    .ok_or_else(|| de::Error::custom("empty application definition"))?;
+
                 let definition = map.next_value(()).await?;
                 if map.next_key::<de::IgnoredAny>(()).await?.is_some() {
                     return Err(de::Error::custom(
@@ -71,9 +70,13 @@ impl de::FromStream for Definition {
 
 impl<'en> en::IntoStream<'en> for Definition {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
-        let mut map = encoder.encode_map(Some(1))?;
-        map.encode_entry(self.0.to_string(), self.1)?;
-        map.end()
+        encoder.collect_map([(self.0, self.1)])
+    }
+}
+
+impl<'en> en::ToStream<'en> for Definition {
+    fn to_stream<E: en::Encoder<'en>>(&'en self, encoder: E) -> Result<E::Ok, E::Error> {
+        encoder.collect_map([(&self.0, &self.1)])
     }
 }
 
@@ -91,29 +94,6 @@ pub(crate) fn into_put(key: Scalar, value: crate::State) -> TCResult<(Link, Scal
         TCError::bad_request(format!("expected a scalar value, found {state:?}"))
     })?;
     Ok((identity, value))
-}
-
-/// Check deletion of an already-validated local application identity.
-pub(crate) fn check_delete(
-    txn: &crate::TxnHandle,
-    identity: &Link,
-    key: &Scalar,
-    kind: &str,
-) -> TCResult<()> {
-    if !matches!(key, Scalar::Value(tc_value::Value::None)) {
-        return Err(TCError::bad_request(format!(
-            "{kind} deletion requires an explicit JSON null"
-        )));
-    }
-
-    let namespace = pathlink::PathBuf::from(identity.path()[0].clone());
-    if !txn.may_mutate(identity, &namespace) {
-        return Err(TCError::unauthorized(format!(
-            "unauthorized {kind} deletion"
-        )));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

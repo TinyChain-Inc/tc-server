@@ -166,7 +166,7 @@ impl BoundRequest {
         self,
         body: Option<State>,
     ) -> tc_error::TCResult<(Option<State>, Self)> {
-        self.txn.check_active()?;
+        self.txn.check_request()?;
         let deadline = self.deadline();
         let request = self;
         let kernel = request.kernel.clone();
@@ -241,9 +241,9 @@ impl BoundRequest {
                 Ok(state)
             }
             Err(error) if ordinary_mutation && !self.txn.is_locked() => {
-                let deadline = self.kernel.deadline();
-                let txn = self.txn.for_cleanup(deadline);
-                if let Err(rollback) = deadline
+                let txn = self.txn.for_cleanup(self.kernel.deadline());
+                if let Err(rollback) = txn
+                    .deadline()
                     .run(Box::pin(self.kernel.coordinate(
                         &txn,
                         crate::txn::TransactionOutcome::Rollback,

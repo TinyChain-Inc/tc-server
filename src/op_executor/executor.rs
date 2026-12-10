@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
 use tc_error::{TCError, TCResult};
@@ -11,7 +12,7 @@ pub(super) async fn resolve_with_admission(
     provider: Scalar,
     values: &HashMap<Id, State>,
     txn: &crate::txn::TxnHandle,
-    self_state: Option<&State>,
+    self_state: Option<&Arc<State>>,
 ) -> TCResult<State> {
     if txn.graph_admitted() {
         return resolve(provider, values, txn, self_state).await;
@@ -26,11 +27,12 @@ pub(crate) struct Executor<'a> {
     txn: &'a crate::txn::TxnHandle,
     resolved: HashMap<Id, State>,
     bindings: BTreeMap<Id, Scalar>,
-    self_state: Option<State>,
+    self_state: Option<Arc<State>>,
 }
 
 #[derive(Debug)]
 struct Schedule {
+    dependencies: BTreeMap<Id, BTreeSet<Id>>,
     dependents: BTreeMap<Id, BTreeSet<Id>>,
     indegree: BTreeMap<Id, usize>,
     ready: BTreeSet<Id>,
@@ -41,7 +43,7 @@ impl<'a> Executor<'a> {
         txn: &'a crate::txn::TxnHandle,
         data: I,
         providers: P,
-        self_state: Option<State>,
+        self_state: Option<Arc<State>>,
     ) -> TCResult<Self>
     where
         I: IntoIterator<Item = (Id, State)>,
@@ -96,6 +98,9 @@ impl<'a> Executor<'a> {
             limits.max_graph_edges,
         )?;
 
+        self.resolved
+            .retain(|id, _| schedule.dependents.contains_key(id));
+
         while !self.resolved.contains_key(&capture) {
             let pending = std::mem::take(&mut schedule.ready);
 
@@ -137,6 +142,7 @@ impl<'a> Executor<'a> {
                 while let Some((id, result)) = futures.next().await {
                     match result {
                         Ok(state) => {
+                            state.check_depth()?;
                             resolved.insert(id, state);
                         }
                         Err(err) => return Err(err),
@@ -145,7 +151,7 @@ impl<'a> Executor<'a> {
             }
 
             for id in resolved.keys() {
-                schedule.complete(id);
+                schedule.complete(id, &mut self.resolved);
             }
 
             self.resolved.extend(resolved);
@@ -167,6 +173,7 @@ impl Schedule {
     ) -> TCResult<Self> {
         let mut required = BTreeSet::new();
         let mut pending = vec![capture.clone()];
+        let mut dependencies = BTreeMap::new();
         let mut dependents = BTreeMap::<Id, BTreeSet<Id>>::new();
         let mut indegree = BTreeMap::new();
         let mut ready = BTreeSet::new();
@@ -187,7 +194,7 @@ impl Schedule {
             let mut provider_dependencies = BTreeSet::new();
             provider.requires(&mut provider_dependencies);
             let mut unresolved = 0usize;
-            for dependency in provider_dependencies.into_iter().rev() {
+            for dependency in provider_dependencies.iter().rev() {
                 edge_count = edge_count
                     .checked_add(1)
                     .ok_or_else(|| TCError::bad_request("operation graph edge count overflow"))?;
@@ -196,16 +203,18 @@ impl Schedule {
                         "operation graph exceeds the {max_edges}-edge limit"
                     )));
                 }
-                if resolved.contains_key(&dependency) {
-                    continue;
-                }
-                unresolved += 1;
                 dependents
                     .entry(dependency.clone())
                     .or_default()
                     .insert(id.clone());
-                pending.push(dependency);
+
+                if !resolved.contains_key(dependency) {
+                    unresolved += 1;
+                    pending.push(dependency.clone());
+                }
             }
+
+            dependencies.insert(id.clone(), provider_dependencies);
             indegree.insert(id.clone(), unresolved);
             if unresolved == 0 {
                 ready.insert(id);
@@ -213,13 +222,14 @@ impl Schedule {
         }
 
         Ok(Self {
+            dependencies,
             dependents,
             indegree,
             ready,
         })
     }
 
-    fn complete(&mut self, id: &Id) {
+    fn complete(&mut self, id: &Id, resolved: &mut HashMap<Id, State>) {
         if let Some(dependents) = self.dependents.get(id) {
             for dependent in dependents {
                 let remaining = self
@@ -230,6 +240,23 @@ impl Schedule {
                 if *remaining == 0 {
                     self.ready.insert(dependent.clone());
                 }
+            }
+        }
+
+        // The entire wave has finished borrowing previous results.
+        for dependency in self
+            .dependencies
+            .remove(id)
+            .expect("completed provider exists")
+        {
+            let consumers = self
+                .dependents
+                .get_mut(&dependency)
+                .expect("dependency has consumers");
+
+            consumers.remove(id);
+            if consumers.is_empty() {
+                resolved.remove(&dependency);
             }
         }
     }

@@ -5,22 +5,20 @@
 
 use std::sync::Arc;
 
-use async_hash::{Digest, Hash, Sha256};
+use async_hash::{Digest, Hash, SequenceHash, Sha256};
 use pathlink::{Link, PathSegment};
 use safecast::TryCastFrom;
-use tc_collection::Collection;
-use tc_collection::collection::CollectionSchema;
+use tc_collection::{Collection, collection::CollectionSchema};
 use tc_error::{TCError, TCResult};
 use tc_ir::{
     DeleteHandler, GetHandler, Handler, Map, OpDef, OpRef, PutHandler, Route, Scalar, Subject,
-    Transact, TxnId,
+    Transact, TxnId, Typed,
 };
 use tc_value::Value;
 
 use crate::storage::ApplicationBlock;
 
 const MANIFEST: &str = "manifest.json";
-
 const MEMBERS: &str = ".native";
 
 pub(crate) struct Root<'a>(pub(crate) &'a crate::cluster::Cluster<crate::cluster::Dir<Service>>);
@@ -33,40 +31,32 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
         Some(Box::new(move |txn, key, value| {
             Box::pin(async move {
                 let (identity, definition) = crate::literal::into_put(key, value)?;
-                let segments = crate::uri::validate_identity(&identity, "service")?;
-                if !txn.may_mutate(&identity, self.0.path()) {
-                    return Err(TCError::unauthorized("unauthorized Service install"));
-                }
-                let conflict_identity = identity.clone();
-                let path = identity.path()[1..].to_vec();
                 self.0
                     .clone()
                     .create_item_if_absent(
                         txn,
-                        &path,
-                        &segments,
-                        definition,
-                        move |existing, expected| {
-                            (existing.definition == *expected)
-                                .then_some(())
-                                .ok_or_else(|| {
-                                    TCError::conflict(format!(
-                                        "immutable Service version {conflict_identity} has conflicting content"
-                                    ))
-                                })
+                        &identity,
+                        || Ok(definition),
+                        |existing, expected| {
+                            Hash::<Sha256>::hash(Typed(&existing.definition))
+                                == Hash::<Sha256>::hash(Typed(expected))
                         },
-                        move |definition| {
+                        |definition| async {
                             let replication = (
                                 Scalar::from(Value::from(identity.clone())),
                                 crate::State::from(definition.clone()),
                             );
 
-                            (replication, move |storage| {
+                            let identity = identity.clone();
+                            Ok((replication, move |storage| {
                                 Service::create(
-                                    txn.id(), storage, identity, definition,
+                                    txn.id(),
+                                    storage,
+                                    identity,
+                                    definition,
                                     txn.execution_limits().max_op_invocations,
                                 )
-                            })
+                            }))
                         },
                     )
                     .await
@@ -158,7 +148,10 @@ impl Service {
             .create_file(
                 txn_id,
                 MANIFEST.parse().expect("manifest name"),
-                ApplicationBlock::Manifest(identity.clone(), Box::new(definition.clone())),
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
+                    identity.clone(),
+                    definition.clone(),
+                ))),
             )
             .await?;
 
@@ -190,9 +183,11 @@ impl Service {
 
         let (identity, definition) = {
             let block = manifest.read::<ApplicationBlock>(txn_id).await?;
-            let ApplicationBlock::Manifest(identity, definition) = &*block else {
+            let ApplicationBlock::Manifest(definition) = &*block else {
                 return Err(TCError::bad_request("unsupported Service manifest"));
             };
+
+            let crate::Definition(identity, definition) = definition.as_ref();
 
             (identity.clone(), Scalar::clone(definition))
         };
@@ -290,10 +285,6 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn identity(&self) -> &Link {
-        &self.identity
-    }
-
     fn as_state(&self) -> crate::State {
         crate::State::Map(
             self.attrs
@@ -334,6 +325,24 @@ impl Transact for Service {
 }
 
 impl crate::cluster::DirItem for Service {
+    fn route_in_cluster<'a>(
+        cluster: &'a crate::cluster::Cluster<Self>,
+        path: &[PathSegment],
+    ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
+        let leaf = cluster.state().route(path)?;
+        if path.is_empty() {
+            return Some(leaf);
+        }
+
+        let mut target = Link::from(cluster.path().clone());
+        target.extend(path.iter().cloned());
+        Some(Box::new(ServiceMutation {
+            cluster,
+            target,
+            leaf,
+        }))
+    }
+
     fn identity(&self) -> &Link {
         &self.identity
     }
@@ -373,7 +382,7 @@ impl crate::cluster::DirItem for Service {
                     TCError::bad_gateway("Service member snapshot is not a collection")
                 })?;
 
-                chain.restore_from(&txn, &snapshot).await?;
+                chain.replace_from(&txn, &snapshot).await?;
             }
         }
 
@@ -387,26 +396,120 @@ impl crate::cluster::DirItem for Service {
     }
 }
 
+/// V1's replication boundary, retaining the selected native verb instead of
+/// routing it again. A participant's `replicate` call deliberately does not forward.
+struct ServiceMutation<'a> {
+    cluster: &'a crate::cluster::Cluster<Service>,
+    target: pathlink::Link,
+    leaf: Box<dyn Handler<'a, crate::State> + 'a>,
+}
+
+async fn write_member<T: Clone, F: std::future::Future<Output = TCResult<()>>>(
+    cluster: &crate::cluster::Cluster<Service>,
+    txn: &crate::TxnHandle,
+    target: &Link,
+    input: T,
+    write: impl FnOnce(T) -> F,
+    forward: impl FnOnce(T) -> (Scalar, Option<crate::State>),
+) -> TCResult<()> {
+    if !txn.may_mutate(&cluster.state().identity, cluster.path()) {
+        return Err(TCError::unauthorized("unauthorized Service mutation"));
+    }
+
+    let peers = cluster.replication_peers(txn).await?;
+    if peers.is_empty() {
+        return write(input).await;
+    }
+
+    write(input.clone()).await?;
+    let (key, value) = forward(input);
+    cluster.replicate(txn, &peers, target, key, value).await
+}
+
+impl<'a> Handler<'a, crate::State> for ServiceMutation<'a> {
+    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, crate::State>>
+    where
+        'txn: 'a,
+    {
+        self.leaf.get()
+    }
+
+    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, crate::State>>
+    where
+        'txn: 'a,
+    {
+        self.leaf.post()
+    }
+
+    fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, crate::State>>
+    where
+        'txn: 'a,
+    {
+        let Self {
+            cluster,
+            target,
+            leaf,
+        } = *self;
+
+        let put = leaf.put()?;
+        Some(Box::new(move |txn, key, value| {
+            Box::pin(async move {
+                write_member(
+                    cluster,
+                    txn,
+                    &target,
+                    (key, value),
+                    |(key, value)| put(txn, key, value),
+                    |(key, value)| (key, Some(value)),
+                )
+                .await
+            })
+        }))
+    }
+
+    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
+    where
+        'txn: 'a,
+    {
+        let Self {
+            cluster,
+            target,
+            leaf,
+        } = *self;
+
+        let delete = leaf.delete()?;
+        Some(Box::new(move |txn, key| {
+            Box::pin(async move {
+                write_member(
+                    cluster,
+                    txn,
+                    &target,
+                    key,
+                    |key| delete(txn, key),
+                    |key| (key, None),
+                )
+                .await
+            })
+        }))
+    }
+}
+
 impl crate::cluster::AsyncHash for Service {
     async fn hash(&self, txn: &crate::TxnHandle) -> TCResult<[u8; 32]> {
-        if self.attrs.is_empty() {
-            return Ok(async_hash::default_hash::<Sha256>().into());
-        }
-
-        let mut hash = Sha256::new();
+        let mut hash = SequenceHash::<Sha256>::default();
         for (name, attr) in &self.attrs {
             let value = match attr {
                 Attr::Chain(chain) => <[u8; 32]>::from(chain.hash(txn).await?),
-                Attr::Scalar(scalar) => Hash::<Sha256>::hash(scalar).into(),
+                Attr::Scalar(scalar) => Hash::<Sha256>::hash(Typed(scalar)).into(),
             };
 
             let mut attribute = Sha256::new();
             attribute.update(Hash::<Sha256>::hash(name));
             attribute.update(value);
-            hash.update(attribute.finalize());
+            hash.update_hash(&attribute.finalize());
         }
 
-        Ok(hash.finalize().into())
+        Ok(hash.finish().into())
     }
 }
 
@@ -417,17 +520,6 @@ impl<'a> Handler<'a, crate::State> for &'a Service {
     {
         Some(Box::new(move |_txn, _key| {
             Box::pin(async move { Ok(crate::State::from(self.definition.clone())) })
-        }))
-    }
-
-    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(
-                async move { crate::literal::check_delete(txn, self.identity(), &key, "Service") },
-            )
         }))
     }
 }

@@ -10,16 +10,34 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{NetworkTime, TxnId};
 use tokio::time::Instant;
 
+use super::handle::ClaimContext;
+use super::{TxnConfig, TxnHandle};
 use crate::auth::{AuthContext, TokenVerifier};
-use super::{TxnConfig, TxnHandle, validate_signed_token};
+
+const CLOCK_SKEW_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TransactionOutcome {
+pub enum TransactionOutcome {
     Commit,
     Rollback,
 }
 
 impl TransactionOutcome {
+    pub(crate) fn from_method(method: tc_ir::Method) -> Option<Self> {
+        match method {
+            tc_ir::Method::Put => Some(Self::Commit),
+            tc_ir::Method::Delete => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn method(self) -> tc_ir::Method {
+        match self {
+            Self::Commit => tc_ir::Method::Put,
+            Self::Rollback => tc_ir::Method::Delete,
+        }
+    }
+
     pub(crate) fn commits(self) -> bool {
         self == Self::Commit
     }
@@ -32,10 +50,10 @@ pub(crate) struct TxnServer {
 
 struct TxnState {
     config: TxnConfig,
-    allocation: tokio::sync::Mutex<()>,
+    allocation: Arc<tokio::sync::Mutex<()>>,
     inner: Mutex<Inner>,
     notify: tokio::sync::Notify,
-    ready: AtomicBool,
+    published: AtomicBool,
     verifier: Arc<dyn TokenVerifier>,
     stop: tokio_util::sync::CancellationToken,
     worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -43,8 +61,20 @@ struct TxnState {
 
 struct Inner {
     active: BTreeMap<TxnId, Active>,
+    finalizing: Option<TxnId>,
     latest_finalized: Option<TxnId>,
     last_allocated: Option<TxnId>,
+}
+
+impl Inner {
+    fn check_cutoff(&self, id: TxnId) -> TCResult<()> {
+        let cutoff = self.latest_finalized.max(self.finalizing);
+        if cutoff.is_some_and(|cutoff| id <= cutoff) {
+            return Err(TCError::conflict("transaction is finalizing or finalized"));
+        }
+
+        Ok(())
+    }
 }
 
 struct Active {
@@ -62,8 +92,9 @@ impl TxnServer {
         self.state.config.workspace()
     }
 
-    pub(super) fn ttl(&self) -> Duration {
-        self.state.config.ttl()
+    pub(super) fn bearer_expiry(&self, id: TxnId) -> SystemTime {
+        let cutoff = self.cutoff_time(id);
+        UNIX_EPOCH + Duration::from_secs(cutoff.as_secs() + u64::from(cutoff.subsec_nanos() != 0))
     }
 
     pub(crate) fn protocol_authority(&self) -> &crate::ProtocolAuthority {
@@ -81,14 +112,15 @@ impl TxnServer {
         let server = Self {
             state: Arc::new(TxnState {
                 config,
-                allocation: tokio::sync::Mutex::new(()),
+                allocation: Arc::new(tokio::sync::Mutex::new(())),
                 inner: Mutex::new(Inner {
                     active: BTreeMap::new(),
+                    finalizing: None,
                     latest_finalized: None,
                     last_allocated: None,
                 }),
                 notify: tokio::sync::Notify::new(),
-                ready: AtomicBool::new(false),
+                published: AtomicBool::new(false),
                 verifier,
                 stop: tokio_util::sync::CancellationToken::new(),
                 worker: tokio::sync::Mutex::new(None),
@@ -99,51 +131,84 @@ impl TxnServer {
         Ok(server)
     }
 
-    pub(crate) async fn bind(
+    pub(crate) fn bind_existing(
         &self,
-        txn_id: Option<TxnId>,
+        id: TxnId,
         token: Option<&AuthContext>,
         kernel: Arc<crate::kernel::KernelInner>,
     ) -> TCResult<TxnHandle> {
-        if !self.is_ready() {
-            return Err(TCError::new(
-                tc_error::ErrorKind::Unavailable,
-                "transaction storage is not ready",
-            ));
-        }
-        match txn_id {
-            None => {
-                let txn_id = self.allocate().await?;
-                let context = token
-                    .map(|auth| {
-                        let claims = auth
-                            .signed()
-                            .map(|signed| super::protocol_snapshot(txn_id, signed))
-                            .transpose()?;
+        self.check_ready()?;
+        self.check_inbound(id)?;
+        let auth = token.ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
+        let signed = auth
+            .signed()
+            .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
 
-                        Ok::<_, TCError>((auth, claims.is_some_and(|claims| claims.read_only)))
-                    })
-                    .transpose()?;
+        let (claims, snapshot) = ClaimContext::verified(id, Arc::clone(signed))
+            .map_err(|_| TCError::unauthorized("invalid transaction authority"))?;
 
-                self.handle(txn_id, true, context, kernel, false)
+        self.handle(
+            id,
+            false,
+            Some((auth, snapshot.read_only, claims)),
+            kernel,
+            false,
+        )
+    }
+
+    pub(crate) async fn bind_new<A: Send + 'static>(
+        &self,
+        token: Option<AuthContext>,
+        kernel: Arc<crate::kernel::KernelInner>,
+        deadline: crate::Deadline,
+        admission: A,
+    ) -> TCResult<(TxnHandle, A)> {
+        self.check_ready()?;
+        let allocation = deadline
+            .wait(Arc::clone(&self.state.allocation).lock_owned())
+            .await?;
+
+        deadline.check()?;
+        self.check_ready()?;
+
+        let id = self.next_id();
+        let read_only = token
+            .as_ref()
+            .and_then(AuthContext::signed)
+            .map(|signed| super::protocol_snapshot(id, signed))
+            .transpose()?
+            .is_some_and(|claims| claims.read_only);
+
+        deadline.check()?;
+
+        let server = self.clone();
+        // Publication holds admission through completion even if the caller times out.
+        let publish = tokio::spawn(async move {
+            let _allocation = allocation;
+            server.publish_id(id).await?;
+            Ok::<_, TCError>(admission)
+        });
+
+        let admission = match deadline.wait(publish).await? {
+            Ok(result) => result?,
+            Err(error) => {
+                self.fatal_recovery(format!("allocation publication task failed: {error}"))
             }
-            Some(txn_id) => {
-                self.reject_finalized(txn_id)?;
-                self.reject_expired(txn_id)?;
-                let token =
-                    token.ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
-                let signed = token
-                    .signed()
-                    .map(Arc::as_ref)
-                    .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
+        };
 
-                let claims = validate_signed_token(txn_id, signed)
-                    .map_err(|_| TCError::unauthorized("invalid transaction authority"))?;
+        deadline.check()?;
+        let context = token
+            .as_ref()
+            .map(|auth| (auth, read_only, ClaimContext::default()));
 
-                let context = Some((token, claims.read_only));
-                self.handle(txn_id, false, context, kernel, false)
-            }
-        }
+        let txn = self.handle(id, true, context, kernel, false)?;
+        Ok((txn, admission))
+    }
+
+    fn check_ready(&self) -> TCResult<()> {
+        self.is_ready()
+            .then_some(())
+            .ok_or_else(storage_unavailable)
     }
 
     pub(crate) fn bind_seed(
@@ -151,8 +216,8 @@ impl TxnServer {
         txn_id: TxnId,
         kernel: Arc<crate::kernel::KernelInner>,
     ) -> TCResult<TxnHandle> {
-        self.reject_finalized(txn_id)?;
-        self.reject_expired(txn_id)?;
+        self.check_ready()?;
+        self.check_inbound(txn_id)?;
         self.handle(txn_id, false, None, kernel, false)
     }
 
@@ -165,10 +230,10 @@ impl TxnServer {
     ) -> TCResult<TxnHandle> {
         use tc_collection::StorageContext;
 
-        if self.is_ready() {
+        if self.state.published.load(Ordering::Acquire) {
             return Err(TCError::conflict("recovery requires an unpublished host"));
         }
-        self.reject_finalized(txn_id)?;
+
         let mut txn = self.handle(txn_id, false, None, kernel, true)?;
         // Startup replay is an unpublished inspection/recovery capability, not
         // ordinary host execution. Its errors must prevent publication.
@@ -177,11 +242,13 @@ impl TxnServer {
     }
 
     pub(crate) async fn finish_recovery(&self) -> TCResult<()> {
+        self.workspace().sync_control_root().await?;
         let cutoff = self.state.inner.lock().latest_finalized;
         if let Some(cutoff) = cutoff {
             self.state.config.workspace().remove_through(cutoff).await?;
         }
-        self.state.ready.store(true, Ordering::Release);
+
+        self.state.published.store(true, Ordering::Release);
         self.state.notify.notify_one();
         Ok(())
     }
@@ -190,24 +257,41 @@ impl TxnServer {
         &self,
         id: TxnId,
         autocommit: bool,
-        context: Option<(&AuthContext, bool)>,
+        context: Option<(&AuthContext, bool, ClaimContext)>,
         kernel: Arc<crate::kernel::KernelInner>,
         recovering: bool,
     ) -> TCResult<TxnHandle> {
-        let (expires, activity) = {
+        let rollback = context
+            .as_ref()
+            .is_some_and(|(_, _, claims)| claims.is_rollback());
+
+        let (expires, cutoff, activity) = {
             let mut inner = self.state.inner.lock();
-            let active = self.admit(&mut inner, id)?;
-            if active.calls.is_closed() || (!recovering && active.expires <= Instant::now()) {
-                return Err(TCError::conflict("transaction has expired"));
+            if !recovering && !self.ready(&inner) {
+                return Err(storage_unavailable());
             }
+
+            let cutoff = inner
+                .active
+                .get(&id)
+                .map_or_else(|| self.expiry(id), |active| active.expires);
 
             let expires = if recovering {
                 self.resources().deadline().instant()
             } else {
-                active.expires
+                cutoff - CLOCK_SKEW_GRACE
             };
 
-            (expires, active.calls.token())
+            if !recovering && (if rollback { cutoff } else { expires }) <= Instant::now() {
+                return Err(TCError::conflict("transaction has expired"));
+            }
+
+            let active = self.admit(&mut inner, id)?;
+            if active.calls.is_closed() {
+                return Err(TCError::conflict("transaction has expired"));
+            }
+
+            (expires, cutoff, active.calls.token())
         };
 
         self.state.notify.notify_one();
@@ -217,101 +301,90 @@ impl TxnServer {
             kernel,
             context,
             autocommit,
-            expires,
+            (expires, cutoff),
             activity,
         ))
     }
 
     fn admit<'a>(&self, inner: &'a mut Inner, id: TxnId) -> TCResult<&'a mut Active> {
-        if inner.latest_finalized.is_some_and(|cutoff| id <= cutoff) {
-            return Err(TCError::conflict("transaction is already finalized"));
-        }
+        inner.check_cutoff(id)?;
 
         Ok(inner.active.entry(id).or_insert_with(|| Active {
             calls: tokio_util::task::TaskTracker::new(),
-            expires: expiry(id, self.state.config.ttl(), self.state.config.grace()),
+            expires: self.expiry(id),
             retry: None,
         }))
     }
 
+    #[cfg(test)]
     pub(crate) async fn allocate(&self) -> TCResult<TxnId> {
-        let txn_id = self.allocate_id().await?;
-        self.admit(&mut self.state.inner.lock(), txn_id)?;
-        self.state.notify.notify_one();
-        Ok(txn_id)
+        self.allocate_ownerless().await
     }
 
     /// Allocate the ordinary read transaction used by unpublished kernel construction.
     pub(crate) async fn allocate_bootstrap(&self) -> TCResult<TxnId> {
-        if self.is_ready() {
+        if self.state.published.load(Ordering::Acquire) {
             return Err(TCError::conflict("bootstrap requires an unpublished host"));
         }
 
-        let txn_id = self.allocate_id().await?;
-        self.admit(&mut self.state.inner.lock(), txn_id)?;
-        self.state.notify.notify_one();
-        Ok(txn_id)
+        self.allocate_ownerless().await
     }
 
-    async fn allocate_id(&self) -> TCResult<TxnId> {
+    async fn allocate_ownerless(&self) -> TCResult<TxnId> {
         let _allocation = self.state.allocation.lock().await;
-        let txn_id = {
-            let inner = self.state.inner.lock();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .min(u128::from(u64::MAX)) as u64;
-            let floor = inner
-                .last_allocated
-                .into_iter()
-                .chain(inner.latest_finalized)
-                .max();
-            let (timestamp, nonce) = match floor {
-                Some(floor) if now <= floor.timestamp().as_nanos() => {
-                    if floor.nonce() == u16::MAX {
-                        (floor.timestamp().as_nanos().saturating_add(1), 0)
-                    } else {
-                        (floor.timestamp().as_nanos(), floor.nonce() + 1)
-                    }
+        let id = self.next_id();
+        self.publish_id(id).await?;
+        self.admit(&mut self.state.inner.lock(), id)?;
+        self.state.notify.notify_one();
+        Ok(id)
+    }
+
+    fn next_id(&self) -> TxnId {
+        let inner = self.state.inner.lock();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+
+        let floor = inner
+            .last_allocated
+            .max(inner.latest_finalized)
+            .max(inner.finalizing);
+
+        let (timestamp, nonce) = match floor {
+            Some(floor) if now <= floor.timestamp().as_nanos() => {
+                if floor.nonce() == u16::MAX {
+                    (floor.timestamp().as_nanos().saturating_add(1), 0)
+                } else {
+                    (floor.timestamp().as_nanos(), floor.nonce() + 1)
                 }
-                _ => (now, 0),
-            };
-            let timestamp = NetworkTime::from_nanos(timestamp);
-            TxnId::from_parts(timestamp, nonce).with_trace(compute_trace(
-                self.state.config.protocol().actor_id(),
-                timestamp,
-                nonce,
-            ))
+            }
+            _ => (now, 0),
         };
-        if let Err(error) = self
-            .state
-            .config
-            .workspace()
-            .write_last_allocated(txn_id)
-            .await
-        {
-            if error.requires_recovery() && self.is_ready() {
+
+        let timestamp = NetworkTime::from_nanos(timestamp);
+        TxnId::from_parts(timestamp, nonce).with_trace(compute_trace(
+            self.state.config.protocol().actor_id(),
+            timestamp,
+            nonce,
+        ))
+    }
+
+    async fn publish_id(&self, id: TxnId) -> TCResult<()> {
+        if let Err(error) = self.state.config.workspace().write_last_allocated(id).await {
+            if error.requires_recovery() && self.state.published.load(Ordering::Acquire) {
                 self.fatal_recovery(format!(
                     "transaction frontier publication failed: {error}; causes: {:?}",
                     error.causes()
                 ));
             }
 
-            self.state.ready.store(false, Ordering::Release);
-            if let Ok((latest_finalized, last_allocated)) =
-                self.state.config.workspace().frontiers().await
-            {
-                let mut inner = self.state.inner.lock();
-                inner.latest_finalized = latest_finalized;
-                inner.last_allocated = last_allocated;
-                self.state.ready.store(true, Ordering::Release);
-            }
             return Err(error);
         }
 
-        self.state.inner.lock().last_allocated = Some(txn_id);
-        Ok(txn_id)
+        self.state.inner.lock().last_allocated = Some(id);
+        Ok(())
     }
 
     pub(crate) fn start_expiry<F, Fut>(&self, runtime: &tokio::runtime::Handle, finalize: F)
@@ -413,10 +486,18 @@ impl TxnServer {
             _ = calls.wait() => {}
         }
 
-        // Coalesce only the expired, quiescent prefix. Binding and closure share
-        // this mutex; an active or not-yet-due identity remains a hard barrier.
+        // Recheck the prefix after waiting, then seal it against new identities
+        // through materialization and cleanup.
         let cutoff = {
-            let inner = self.state.inner.lock();
+            let mut inner = self.state.inner.lock();
+            if inner
+                .active
+                .first_key_value()
+                .is_none_or(|(&id, _)| id != cutoff)
+            {
+                return;
+            }
+
             let mut last = cutoff;
             for (&id, active) in inner.active.range(cutoff..) {
                 if active.retry.unwrap_or(active.expires) > now || !active.calls.is_empty() {
@@ -427,6 +508,7 @@ impl TxnServer {
                 last = id;
             }
 
+            inner.finalizing = Some(last);
             last
         };
 
@@ -444,6 +526,10 @@ impl TxnServer {
             .write_latest_finalized(cutoff)
             .await
         {
+            if error.requires_recovery() {
+                self.fatal_recovery(format!("finalized frontier publication failed: {error}"));
+            }
+
             self.defer(cutoff, "persist finalized cutoff", error);
             return;
         }
@@ -456,8 +542,8 @@ impl TxnServer {
         {
             let mut inner = self.state.inner.lock();
             inner.latest_finalized = Some(cutoff);
+            inner.finalizing = None;
             inner.active.retain(|id, _| *id > cutoff);
-            self.state.ready.store(true, Ordering::Release);
         }
 
         self.state.notify.notify_one();
@@ -468,7 +554,7 @@ impl TxnServer {
     pub(crate) fn fatal_recovery(&self, error: impl std::fmt::Display) -> ! {
         use std::io::Write;
 
-        self.state.ready.store(false, Ordering::Release);
+        self.state.published.store(false, Ordering::Release);
 
         // Fatal diagnostics must survive an uninitialized logging backend.
         let _ = writeln!(std::io::stderr().lock(), "{error}");
@@ -477,7 +563,6 @@ impl TxnServer {
 
     fn defer(&self, cutoff: TxnId, operation: &str, error: impl std::fmt::Display) {
         log::error!("failed to {operation} at transaction cutoff {cutoff}: {error}");
-        self.state.ready.store(false, Ordering::Release);
         if let Some((_, active)) = self.state.inner.lock().active.range_mut(..=cutoff).next() {
             active.retry = Some(Instant::now() + Duration::from_secs(1));
         }
@@ -502,48 +587,56 @@ impl TxnServer {
         Ok(())
     }
 
-    fn reject_finalized(&self, txn_id: TxnId) -> TCResult<()> {
-        if self
-            .state
-            .inner
-            .lock()
-            .latest_finalized
-            .is_some_and(|cutoff| txn_id <= cutoff)
-        {
-            Err(TCError::conflict(format!(
-                "transaction {txn_id} is at or below the finalized frontier"
-            )))
-        } else {
-            Ok(())
-        }
-    }
+    fn check_inbound(&self, id: TxnId) -> TCResult<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
 
-    fn reject_expired(&self, txn_id: TxnId) -> TCResult<()> {
-        if expiry(txn_id, self.state.config.ttl(), self.state.config.grace()) <= Instant::now() {
-            Err(TCError::conflict(format!(
-                "transaction {txn_id} has expired"
-            )))
-        } else {
-            Ok(())
+        if id.timestamp().as_nanos() == 0
+            || u128::from(id.timestamp().as_nanos()) > (now + CLOCK_SKEW_GRACE).as_nanos()
+        {
+            return Err(TCError::bad_request("invalid transaction timestamp"));
         }
+
+        self.state.inner.lock().check_cutoff(id)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.state.ready.load(Ordering::Acquire)
+        self.ready(&self.state.inner.lock())
+    }
+
+    fn cutoff_time(&self, id: TxnId) -> Duration {
+        let ttl = u64::try_from(self.state.config.ttl().as_nanos()).unwrap_or(u64::MAX);
+        Duration::from_nanos(
+            id.timestamp()
+                .as_nanos()
+                .saturating_add(ttl)
+                .saturating_add(CLOCK_SKEW_GRACE.as_nanos() as u64),
+        )
+    }
+
+    fn expiry(&self, id: TxnId) -> Instant {
+        let remaining = (UNIX_EPOCH + self.cutoff_time(id))
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+
+        Instant::now() + remaining
+    }
+
+    fn ready(&self, inner: &Inner) -> bool {
+        self.state.published.load(Ordering::Acquire)
+            && inner
+                .active
+                .first_key_value()
+                .is_none_or(|(_, active)| active.retry.is_none())
     }
 }
 
-fn expiry(txn_id: TxnId, ttl: Duration, grace: Duration) -> Instant {
-    let nanos = txn_id
-        .timestamp()
-        .as_nanos()
-        .saturating_add(ttl.as_nanos().min(u128::from(u64::MAX)) as u64)
-        .saturating_add(grace.as_nanos().min(u128::from(u64::MAX)) as u64);
-    let remaining = UNIX_EPOCH
-        .checked_add(Duration::from_nanos(nanos))
-        .and_then(|expiry| expiry.duration_since(SystemTime::now()).ok())
-        .unwrap_or_default();
-    Instant::now() + remaining
+fn storage_unavailable() -> TCError {
+    TCError::new(
+        tc_error::ErrorKind::Unavailable,
+        "transaction storage is not ready",
+    )
 }
 
 fn compute_trace(host_id: &str, timestamp: NetworkTime, nonce: u16) -> [u8; 32] {

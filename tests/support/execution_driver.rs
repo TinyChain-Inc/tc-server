@@ -2,8 +2,8 @@ use tc_ir::{Cond, Map, OpDef, Scalar, TCRef};
 use tc_state::OpExecutor;
 use tc_value::Value;
 
-use crate::State;
 use super::*;
+use crate::State;
 
 async fn txn(name: &str) -> TxnHandle {
     let mut limits = crate::HostLimits {
@@ -12,14 +12,10 @@ async fn txn(name: &str) -> TxnHandle {
     };
 
     limits.execution.parallel_graph_ops = 1;
-    crate::txn::test_kernel_with_limits(
-        name,
-        crate::txn::test_workspace(name),
-        limits,
-    )
-    .await
-    .test_txn()
-    .await
+    crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits)
+        .await
+        .test_txn()
+        .await
 }
 
 fn op() -> OpDef {
@@ -59,14 +55,13 @@ async fn default_nested_execution_admits_sixty_four_and_rejects_sixty_five() {
             let txn = txn(&format!("driver-depth-{depth}")).await;
             let marker: Arc<[u8]> = vec![1; 16].into();
             let result = txn
-                .execute_op(nested(depth), args(Arc::clone(&marker)), None, None)
+                .execute_op(nested(depth), args(Arc::clone(&marker)), None)
                 .await;
 
             if depth == 64 {
                 let state = result.unwrap();
-                assert!(matches!(&state, State::Scalar(value)
-                    if matches!(&value, Scalar::Value(value)
-                        if matches!(&value, Value::Number(number) if *number == 1_u64.into()))));
+                assert!(matches!(&state, State::Scalar(Scalar::Value(value))
+                        if matches!(&value, Value::Number(number) if *number == 1_u64.into())));
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), tc_error::ErrorKind::Unavailable);
@@ -104,7 +99,7 @@ async fn cancellation_releases_waiting_queued_and_active_invocations() {
             }
 
             let marker: Arc<[u8]> = vec![7; 16].into();
-            let mut caller = Box::pin(txn.execute_op(op(), args(Arc::clone(&marker)), None, None));
+            let mut caller = Box::pin(txn.execute_op(op(), args(Arc::clone(&marker)), None));
             for _ in 0..4 {
                 assert!(futures::poll!(&mut caller).is_pending());
             }
@@ -156,7 +151,7 @@ async fn cancellation_releases_waiting_queued_and_active_invocations() {
         drop(permit);
         drop(txn.admit_graph_op().await.unwrap());
         let error = txn
-            .execute_op(op(), State::Map(Map::new()), None, None)
+            .execute_op(op(), State::Map(Map::new()), None)
             .await
             .unwrap_err();
 
@@ -173,8 +168,7 @@ async fn dropping_the_process_releases_nested_frames_and_graph_admission() {
         let txn = txn("driver-process-drop").await;
         let marker: Arc<[u8]> = vec![9; 16].into();
         let initial = txn.execution_budget.load(Ordering::Acquire);
-        let mut process =
-            Box::pin(txn.execute_op(nested(64), args(Arc::clone(&marker)), None, None));
+        let mut process = Box::pin(txn.execute_op(nested(64), args(Arc::clone(&marker)), None));
 
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -197,17 +191,6 @@ async fn dropping_the_process_releases_nested_frames_and_graph_admission() {
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn retaining_known_capabilities_reuses_token_storage() {
-    let source = txn("retained-token-storage").await;
-    let mut target = source.clone();
-    let activity = target.activity.clone();
-    let expiry = target.expires;
-    target.retain_source(&source).unwrap();
-    assert!(Arc::ptr_eq(&activity, &target.activity));
-    assert_eq!(target.expires, expiry);
 }
 
 #[tokio::test]
@@ -273,7 +256,9 @@ async fn projection_preserves_fixed_expiry_for_retained_results() {
 
 #[tokio::test]
 async fn projection_rechecks_expiry_after_storage_acquisition() {
-    use tc_collection::btree::{BTree, BTreeColumnSchema, BTreeSchema};
+    use tc_collection::Collection;
+    use tc_collection::btree::{BTreeColumnSchema, BTreeSchema};
+    use tc_collection::collection::CollectionSchema;
     use tc_ir::Transact;
 
     let kernel = crate::txn::test_kernel("blocked-projection").await;
@@ -284,16 +269,22 @@ async fn projection_rechecks_expiry_after_storage_acquisition() {
     let schema = BTreeSchema::try_from(vec![BTreeColumnSchema {
         name: "id".into(),
         dtype,
-        max_size: None,
     }])
     .unwrap();
 
-    let tree = BTree::<TxnHandle>::create(dir, schema).await.unwrap();
+    let tree = Collection::<TxnHandle>::create(dir, CollectionSchema::BTree(schema))
+        .await
+        .unwrap();
+
+    let Collection::BTree(tree) = tree else {
+        unreachable!()
+    };
+
     tree.insert_row(&writer, vec![Value::from(1_u64)])
         .await
         .unwrap();
 
-    let state = State::from(tc_collection::Collection::BTree(Box::new(tree.clone())));
+    let state = State::from(Collection::BTree(tree.clone()));
     txn.expires = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let error = {
         let mut projection = std::pin::pin!(txn.view(state, txn.deadline));

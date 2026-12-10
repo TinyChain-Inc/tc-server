@@ -1,11 +1,10 @@
 use std::time::Duration;
 
-use hyper::rt::Executor;
-use hyper::{Body, Request};
+use hyper::{Body, Request, rt::Executor};
 use tower::Service;
 
-use crate::{Kernel, Method};
 use super::{KernelService, Transport};
+use crate::{Kernel, Method};
 
 #[cfg(feature = "http-client")]
 #[tokio::test]
@@ -155,7 +154,13 @@ async fn cancelling_transport_drops_unfinished_response_ownership() {
 async fn http_shutdown_waits_for_an_admitted_upload_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let kernel = crate::txn::test_kernel("http-upload-drain").await;
+    let name = "http-upload-drain";
+    let mut limits = crate::HostLimits::default();
+    limits.ingress.active_connections = 1;
+    limits.execution.request_deadline = Duration::from_millis(500);
+    let kernel =
+        crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopping) = tokio::sync::oneshot::channel();
@@ -163,6 +168,11 @@ async fn http_shutdown_waits_for_an_admitted_upload_deadline() {
         super::HttpServer::new(kernel.clone())
             .serve_listener_with_shutdown(listener, async { stopping.await.unwrap() }),
     );
+
+    let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+    idle.write_all(b"GET /host/health HTTP/1.1\r\nHost: local")
+        .await
+        .unwrap();
 
     let earliest_deadline = kernel.deadline();
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -176,6 +186,15 @@ async fn http_shutdown_waits_for_an_admitted_upload_deadline() {
         .unwrap();
 
     assert_eq!(&response, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let mut end = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), idle.read(&mut end))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
     stop.send(()).unwrap();
     kernel.shutdown_started().await;
     assert!(

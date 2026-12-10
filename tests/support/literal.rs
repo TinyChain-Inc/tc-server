@@ -8,22 +8,33 @@ use super::*;
 
 #[tokio::test]
 async fn definition_is_exactly_one_entry() {
+    async fn encode<'en>(definition: impl en::IntoStream<'en> + 'en) -> Vec<u8> {
+        destream_json::encode(definition)
+            .unwrap()
+            .try_fold(Vec::new(), |mut bytes, chunk| async move {
+                bytes.extend_from_slice(&chunk);
+                Ok(bytes)
+            })
+            .await
+            .unwrap()
+    }
+
     let identity: Link = "/service/example/catalog/1.0.0".parse().unwrap();
     let definition = Scalar::from(Value::String("catalog".into()));
-    let encoded = destream_json::encode(Definition(identity.clone(), definition.clone()))
-        .unwrap()
-        .try_fold(Vec::new(), |mut bytes, chunk| async move {
-            bytes.extend_from_slice(&chunk);
-            Ok(bytes)
-        })
-        .await
-        .unwrap();
+    let original = Definition(identity.clone(), definition.clone());
+    let borrowed = encode(&original).await;
+    let owned = encode(original).await;
+
+    assert_eq!(borrowed, owned);
+    assert_eq!(owned, br#"{"/service/example/catalog/1.0.0":"catalog"}"#);
+
     let Definition(decoded_identity, decoded_definition) = destream_json::try_decode(
         (),
-        futures::stream::iter([Ok::<_, io::Error>(encoded.into())]),
+        futures::stream::iter([Ok::<_, io::Error>(owned.into())]),
     )
     .await
     .unwrap();
+
     assert_eq!(
         (decoded_identity, decoded_definition),
         (identity, definition)

@@ -1,32 +1,27 @@
-use futures::FutureExt;
-use futures::future::BoxFuture;
+use futures::{FutureExt, future::BoxFuture};
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::{IntoView, Map, Scalar, TxnId};
+use tc_ir::{Map, Scalar, TxnId};
 
 use crate::gateway::RpcGateway;
 use crate::{Method, State};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[derive(Clone)]
-pub struct HttpGateway {
-    client: hyper::Client<hyper::client::HttpConnector, hyper::Body>,
+pub(crate) type HttpClient = hyper::Client<hyper::client::HttpConnector, hyper::Body>;
+
+pub(crate) fn client() -> HttpClient {
+    let mut connector = hyper::client::HttpConnector::new();
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    hyper::Client::builder().build(connector)
 }
+
+#[derive(Clone, Default)]
+pub struct HttpGateway;
 
 impl HttpGateway {
     pub fn new() -> Self {
-        let mut connector = hyper::client::HttpConnector::new();
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        Self {
-            client: hyper::Client::builder().build(connector),
-        }
-    }
-}
-
-impl Default for HttpGateway {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -37,11 +32,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         key: Scalar,
     ) -> BoxFuture<'static, TCResult<State>> {
-        let client = self.client.clone();
         async move {
             let body = encode_state_body(State::from(key), txn.clone()).await?;
             let response =
-                send_request(&client, Method::Get, target, &txn, "application/json", body).await?;
+                send_request(Method::Get, target, &txn, "application/json", body).await?;
+
             decode_state_response(response, &txn).await
         }
         .boxed()
@@ -54,7 +49,6 @@ impl RpcGateway for HttpGateway {
         key: Scalar,
         value: State,
     ) -> BoxFuture<'static, TCResult<()>> {
-        let client = self.client.clone();
         async move {
             let (content_type, body) = if crate::uri::is_application_root(&target) {
                 encode_application_put(key, value)?
@@ -66,8 +60,8 @@ impl RpcGateway for HttpGateway {
                 )
             };
 
-            let response =
-                send_request(&client, Method::Put, target, &txn, content_type, body).await?;
+            let response = send_request(Method::Put, target, &txn, content_type, body).await?;
+
             crate::outbound_http::consume(response, txn.deadline(), txn.request_body_limit(), false)
                 .await
         }
@@ -80,18 +74,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         params: Map<State>,
     ) -> BoxFuture<'static, TCResult<State>> {
-        let client = self.client.clone();
         async move {
             let body = encode_state_body(State::from(params), txn.clone()).await?;
-            let response = send_request(
-                &client,
-                Method::Post,
-                target,
-                &txn,
-                "application/json",
-                body,
-            )
-            .await?;
+            let response =
+                send_request(Method::Post, target, &txn, "application/json", body).await?;
+
             crate::outbound_http::decode(
                 response,
                 txn.clone(),
@@ -109,18 +96,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         key: Scalar,
     ) -> BoxFuture<'static, TCResult<()>> {
-        let client = self.client.clone();
         async move {
             let body = encode_state_body(State::from(key), txn.clone()).await?;
-            let response = send_request(
-                &client,
-                Method::Delete,
-                target,
-                &txn,
-                "application/json",
-                body,
-            )
-            .await?;
+            let response =
+                send_request(Method::Delete, target, &txn, "application/json", body).await?;
+
             crate::outbound_http::consume(response, txn.deadline(), txn.request_body_limit(), false)
                 .await
         }
@@ -179,7 +159,7 @@ impl crate::replication::ClusterGateway for HttpGateway {
         };
 
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
                 hyper::Method::PUT,
                 peer_txn_url(peer, &target.to_string(), txn.id())?,
@@ -203,7 +183,7 @@ impl crate::replication::ClusterGateway for HttpGateway {
     ) -> TCResult<()> {
         let body = crate::http_body::json_body(key);
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
                 hyper::Method::DELETE,
                 peer_txn_url(peer, &target.to_string(), txn.id())?,
@@ -223,16 +203,12 @@ impl crate::replication::ClusterGateway for HttpGateway {
         token: &str,
         txn: &crate::TxnHandle,
         resource: &pathlink::PathBuf,
-        commit: bool,
+        outcome: crate::TransactionOutcome,
     ) -> TCResult<()> {
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
-                if commit {
-                    hyper::Method::PUT
-                } else {
-                    hyper::Method::DELETE
-                },
+                http_method(outcome.method()),
                 peer_txn_url(
                     peer,
                     &pathlink::ToUrl::from(&resource[..]).to_string(),
@@ -274,7 +250,6 @@ pub(crate) fn peer_txn_url(peer: &str, path: &str, txn_id: TxnId) -> TCResult<St
 }
 
 async fn send_request(
-    client: &hyper::Client<hyper::client::HttpConnector, hyper::Body>,
     method: Method,
     target: pathlink::Link,
     txn: &crate::TxnHandle,
@@ -285,7 +260,7 @@ async fn send_request(
         .map_err(|error| TCError::bad_request(format!("invalid RPC target: {error}")))?;
     let uri = crate::uri::append_kernel_txn_id(&mut url, txn.id())?;
     send_http(
-        client,
+        txn.http_client(),
         http_method(method),
         uri,
         txn.authorization_header(),
@@ -358,7 +333,7 @@ fn http_method(method: Method) -> hyper::Method {
 }
 
 async fn encode_state_body(state: State, txn: crate::TxnHandle) -> TCResult<hyper::Body> {
-    let view = state.into_view(txn).await?;
+    let view = txn.view(state, txn.deadline()).await?;
     Ok(crate::http_body::json_body(view))
 }
 

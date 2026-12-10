@@ -6,10 +6,10 @@ use std::sync::Arc;
 use pathlink::PathSegment;
 use semver::Version;
 use tc_error::{TCError, TCResult};
-use tc_ir::{Handler, Id, Map, Route, Transact, TxnId};
+use tc_ir::{Handler, Id, Map, Route, Scalar, Transact, TxnId};
 
-use crate::storage::ApplicationBlock;
 use super::{AsyncHash, Cluster, DirItem, REPLICAS};
+use crate::{State, storage::ApplicationBlock};
 
 impl<T> Cluster<Dir<T>>
 where
@@ -199,7 +199,7 @@ where
     };
 
     parent.state().delete(txn.id(), name).await?;
-    let mut empty = parent.state().entries(txn.id()).await?.is_empty();
+    let mut empty = parent.state().members.is_empty(txn.id()).await?;
     for (parent, name) in ancestors {
         if !empty {
             break;
@@ -207,11 +207,13 @@ where
         let Some(DirEntry::Dir(child)) = parent.state().entry(txn.id(), &name).await? else {
             break;
         };
-        empty = child.state().entries(txn.id()).await?.is_empty();
+
+        empty = child.state().members.is_empty(txn.id()).await?;
         if empty {
             parent.state().delete(txn.id(), name).await?;
         }
     }
+
     Ok(())
 }
 
@@ -252,15 +254,32 @@ where
         txn_id: TxnId,
     ) -> Pin<Box<dyn Future<Output = TCResult<Vec<T>>> + Send + '_>> {
         Box::pin(async move {
-            let entries = self.members.iter(txn_id).await.map_err(TCError::from)?;
             let mut items = Vec::new();
+            self.visit_items(txn_id, &mut |item| {
+                items.push(item.clone());
+                Ok(())
+            })
+            .await?;
+
+            Ok(items)
+        })
+    }
+
+    pub(crate) fn visit_items<'a>(
+        &'a self,
+        txn_id: TxnId,
+        visit: &'a mut (impl FnMut(&T) -> TCResult<()> + Send),
+    ) -> Pin<Box<dyn Future<Output = TCResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let entries = self.members.iter(txn_id).await.map_err(TCError::from)?;
             for (_, entry) in entries {
                 match &*entry {
-                    DirEntry::Dir(dir) => items.extend(dir.state().items(txn_id).await?),
-                    DirEntry::Item(item) => items.push(item.state().clone()),
+                    DirEntry::Dir(dir) => dir.state().visit_items(txn_id, visit).await?,
+                    DirEntry::Item(item) => visit(item.state())?,
                 }
             }
-            Ok(items)
+
+            Ok(())
         })
     }
 
@@ -374,28 +393,56 @@ where
         }
     }
 
-    pub(crate) fn create_item_if_absent<'a, Input, Verify, Prepare, Create, Fut>(
+    pub(crate) fn create_item_if_absent<
+        'a,
+        Analyze,
+        Input,
+        Verify,
+        Prepare,
+        Prepared,
+        Create,
+        Fut,
+    >(
         self,
         txn: &'a crate::TxnHandle,
-        path: &'a [PathSegment],
-        structural: &'a [Id],
-        input: Input,
+        identity: &'a pathlink::Link,
+        analyze: Analyze,
         verify: Verify,
         prepare: Prepare,
     ) -> Pin<Box<dyn Future<Output = TCResult<()>> + Send + 'a>>
     where
+        Analyze: FnOnce() -> TCResult<Input> + Send + 'a,
         Input: Send + 'a,
-        Verify: FnOnce(&T, &Input) -> TCResult<()> + Send + 'a,
-        Prepare: FnOnce(Input) -> ((tc_ir::Scalar, crate::State), Create) + Send + 'a,
+        Verify: FnOnce(&T, &Input) -> bool + Send + 'a,
+        Prepare: FnOnce(Input) -> Prepared + Send + 'a,
+        Prepared: Future<Output = TCResult<((tc_ir::Scalar, crate::State), Create)>> + Send + 'a,
         Create: FnOnce(txfs::Dir<TxnId, ApplicationBlock>) -> Fut + Send + 'a,
         Fut: Future<Output = TCResult<T>> + Send + 'a,
     {
         Box::pin(async move {
-            self.check_structure(txn.id(), path).await?;
+            let kind = self.path()[0].as_str();
+            let structural = crate::uri::validate_identity(identity, kind)?;
+
+            if !txn.may_mutate(identity, self.path()) {
+                return Err(TCError::unauthorized(format!(
+                    "unauthorized {kind} install"
+                )));
+            }
+
+            let input = analyze()?;
+            let path = &identity.path()[1..];
             match self.clone().lookup(txn, path).await? {
                 Resolved::Item {
                     cluster, suffix, ..
-                } if suffix.is_empty() => verify(cluster.state(), &input),
+                } if suffix.is_empty() => {
+                    if verify(cluster.state(), &input) {
+                        Ok(())
+                    } else {
+                        Err(TCError::conflict(format!(
+                            "immutable application version {identity} has conflicting content"
+                        )))
+                    }
+                }
                 Resolved::Item { .. } => Err(TCError::conflict(
                     "an application item blocks this immutable identity",
                 )),
@@ -406,9 +453,11 @@ where
                         ));
                     }
 
+                    self.check_structure(txn.id(), path).await?;
                     let consumed = cluster.path().len().saturating_sub(1);
                     let peers = self.replication_peers(txn).await?;
-                    let ((key, value), create) = prepare(input);
+                    let ((key, value), create) = prepare(input).await?;
+
                     cluster
                         .create_item(txn, &structural[consumed..], create)
                         .await?;
@@ -594,29 +643,39 @@ where
             let segments = target.path().get(1..).unwrap_or_default();
             match self.clone().lookup(txn, segments).await? {
                 Resolved::Dir { cluster, unmatched } => {
-                    if txn.is_locked() {
-                        return cluster
-                            .invoke(txn, unmatched, method, body, &target.to_string())
-                            .await;
-                    }
+                    let (entered, _call);
+                    let txn = if txn.is_locked() {
+                        txn
+                    } else {
+                        (entered, _call) = cluster.enter(txn).await?;
+                        &entered
+                    };
 
-                    if method != tc_ir::Method::Get {
-                        cluster.check_structure(txn.id(), &unmatched).await?;
-                    }
-
-                    let (txn, _call) = cluster.enter(txn).await?;
-                    if segments.is_empty()
+                    if !txn.is_locked()
+                        && segments.is_empty()
                         && unmatched.is_empty()
                         && method == tc_ir::Method::Put
                         && body.is_some()
                     {
-                        return crate::kernel::invoke_handler(Box::new(&namespace), &txn, method, body)
-                            .await
-                            .map(Some);
+                        return crate::kernel::invoke_handler(
+                            Box::new(&namespace),
+                            txn,
+                            method,
+                            body,
+                        )
+                        .await
+                        .map(Some);
                     }
 
                     cluster
-                        .invoke(&txn, unmatched, method, body, &target.to_string())
+                        .invoke(
+                            txn,
+                            unmatched,
+                            method,
+                            body,
+                            &target.to_string(),
+                            Self::route_directory,
+                        )
                         .await
                 }
                 Resolved::Item {
@@ -624,56 +683,73 @@ where
                     suffix,
                     ancestors,
                 } => {
-                    let explicit_delete = method == tc_ir::Method::Delete
+                    if method == tc_ir::Method::Delete
                         && suffix.is_empty()
-                        && body.as_ref().is_some_and(|state| {
-                            matches!(
-                                state,
-                                tc_state::State::None
-                                    | tc_state::State::Scalar(tc_ir::Scalar::Value(
-                                        tc_value::Value::None
-                                    ))
-                            )
-                        });
+                        && body.is_some()
+                        && !txn.is_locked()
+                    {
+                        txn.check_write()?;
+                        if !body.as_ref().is_some_and(State::is_none) {
+                            return Err(TCError::bad_request(
+                                "application deletion requires explicit null",
+                            ));
+                        }
 
-                    if explicit_delete && !txn.is_locked() {
+                        let identity = cluster.state().identity();
+                        if !txn.may_mutate(identity, self.path()) {
+                            return Err(TCError::unauthorized("unauthorized application deletion"));
+                        }
+
                         let (txn, _call) = self.enter(txn).await?;
                         self.check_structure(txn.id(), segments).await?;
+                        cluster.state().validate_delete(self.state(), &txn).await?;
                         let peers = self.replication_peers(&txn).await?;
-
-                        let txn = cluster.state().bind(&txn);
-                        let state = cluster
-                            .invoke(&txn, suffix, method, body, &target.to_string())
-                            .await?;
 
                         remove_membership(&txn, ancestors).await?;
 
-                        self.replicate(
-                            &txn,
-                            &peers,
-                            cluster.state().identity(),
-                            tc_ir::Scalar::default(),
-                            None,
-                        )
-                        .await?;
+                        self.replicate(&txn, &peers, identity, Scalar::default(), None)
+                            .await?;
 
-                        return Ok(state);
+                        return Ok(Some(crate::State::default()));
                     }
 
-                    if txn.is_locked() {
-                        return cluster
-                            .invoke(txn, suffix, method, body, &target.to_string())
-                            .await;
-                    }
+                    let (bound, _call);
+                    let txn = if txn.is_locked() {
+                        txn
+                    } else {
+                        let (entered, call) = cluster.enter(txn).await?;
+                        _call = call;
+                        bound = cluster.state().bind(&entered);
+                        &bound
+                    };
 
-                    let (txn, _call) = cluster.enter(txn).await?;
-                    let txn = cluster.state().bind(&txn);
                     cluster
-                        .invoke(&txn, suffix, method, body, &target.to_string())
+                        .invoke(
+                            txn,
+                            suffix,
+                            method,
+                            body,
+                            &target.to_string(),
+                            Cluster::route_item,
+                        )
                         .await
                 }
             }
         })
+    }
+
+    fn route_directory<'a>(
+        cluster: &'a Self,
+        path: &[PathSegment],
+    ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
+        if super::is_replica_route(path) {
+            cluster.replica_handler(
+                path,
+                Some(|cluster, id| Box::pin(cluster.check_structure(id, &[]))),
+            )
+        } else {
+            cluster.state().route(path)
+        }
     }
 }
 

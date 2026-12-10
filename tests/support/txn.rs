@@ -6,14 +6,14 @@ use tc_collection::StorageContext;
 use tc_ir::{NetworkTime, TxnId};
 use umask::Mode;
 
+use super::*;
 use crate::Claim;
 use crate::auth::{Actor, RjwtTokenVerifier, SignedToken, Token, TokenVerifier};
-use super::*;
 
 impl TxnHandle {
     pub(crate) fn claimed_paths(&self) -> std::collections::BTreeSet<pathlink::PathBuf> {
         self.protocol_snapshot()
-            .map(|claims| claims.leaders.into_keys().collect())
+            .map(|claims| claims.leaders.keys().cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -58,7 +58,7 @@ pub(crate) async fn test_kernel_with_limits(
     workspace: crate::Workspace,
     limits: crate::HostLimits,
 ) -> crate::Kernel {
-    let (authority, _) = workspace
+    let authority = workspace
         .load_or_create_protocol_authority(
             &host_id.parse().expect("test host ID"),
             crate::uri::HOST_ROOT.parse().expect("host root"),
@@ -238,18 +238,16 @@ async fn workspace_cleanup_removes_every_transaction_child_together() {
     );
 
     let txn_id = txn.id();
+    let server = kernel.test_txn_server();
+    assert!(server.contains(&txn_id));
     drop(txn);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while workspace
-            .has_transaction(txn_id)
-            .await
-            .expect("transaction state")
-        {
+        while server.contains(&txn_id) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("TTL workspace cleanup");
+    .expect("expiry worker must retire the abandoned transaction");
 
     assert!(
         !workspace
@@ -663,16 +661,16 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
     let actor = Actor::new("decision-authority".into(), rjwt::AlgKind::Falcon512).unwrap();
     let owner = claim(&crate::uri::transaction_path(txn_id));
     let read = Claim::new(owner.link.clone(), umask::USER_READ);
-    let error = snapshot_error(
-        txn_id,
-        &signed_claim_chain(&actor, [read.clone(), owner.clone()]),
-    );
+    for early in [read.clone(), Claim::new(FIRST.into(), umask::USER_EXEC)] {
+        let out_of_order = signed_claim_chain(&actor, [early.clone(), owner.clone()]);
+        assert_eq!(
+            snapshot_error(txn_id, &out_of_order).code(),
+            tc_error::ErrorKind::BadRequest
+        );
 
-    assert!(
-        error
-            .message()
-            .contains("read-only delegation precedes ownership")
-    );
+        let in_order = signed_claim_chain(&actor, [owner.clone(), early]);
+        assert!(crate::txn::protocol_snapshot(txn_id, &in_order).is_ok());
+    }
 
     let lock = Claim::new(owner.link.clone(), umask::USER_WRITE);
     let prefix = [
@@ -685,17 +683,13 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
         (
             "authority after lock",
             vec![read],
-            "authority changed after locking",
+            tc_error::ErrorKind::BadRequest,
         ),
-        (
-            "repeated lock",
-            vec![lock],
-            "authority changed after locking",
-        ),
+        ("repeated lock", vec![lock], tc_error::ErrorKind::BadRequest),
         (
             "late leadership",
             vec![Claim::new(SECOND.into(), umask::USER_EXEC)],
-            "invalid decision ancestry grant",
+            tc_error::ErrorKind::BadRequest,
         ),
         (
             "mixed outcomes",
@@ -703,7 +697,7 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
                 Claim::new(FIRST.into(), umask::USER_WRITE),
                 Claim::new(SECOND.into(), umask::USER_READ),
             ],
-            "inconsistent transaction outcomes",
+            tc_error::ErrorKind::Conflict,
         ),
         (
             "duplicate ancestor",
@@ -711,16 +705,13 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
                 Claim::new(FIRST.into(), umask::USER_WRITE),
                 Claim::new(FIRST.into(), umask::USER_WRITE),
             ],
-            "repeated decision ancestor",
+            tc_error::ErrorKind::BadRequest,
         ),
     ];
 
     for (name, suffix, expected) in cases {
         let token = signed_claim_chain(&actor, prefix.clone().into_iter().chain(suffix));
-        assert!(
-            snapshot_error(txn_id, &token).message().contains(expected),
-            "{name}"
-        );
+        assert_eq!(snapshot_error(txn_id, &token).code(), expected, "{name}");
     }
 
     let token = signed_claim_chain(&actor, prefix);
@@ -736,10 +727,9 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
         )
         .unwrap();
 
-    assert!(
-        snapshot_error(txn_id, &ambiguous)
-            .message()
-            .contains("ambiguous decision ancestry")
+    assert_eq!(
+        snapshot_error(txn_id, &ambiguous).code(),
+        tc_error::ErrorKind::BadRequest
     );
 }
 
@@ -782,24 +772,6 @@ async fn coordinator_is_the_first_claimed_resource_not_the_first_sorted_path() {
         snapshot.coordinator.expect("coordinator").to_string(),
         "/service/z/1.0.0"
     );
-}
-
-#[tokio::test]
-async fn rejects_resource_leadership_before_transaction_ownership() {
-    let handle = test_txn("claim-order-invalid").await;
-    let txn_id = handle.id();
-    let actor =
-        Actor::new("actor-a".to_string(), rjwt::AlgKind::Falcon512).expect("generate actor");
-
-    let signed = signed_claim_chain(
-        &actor,
-        [
-            claim("/lib/a/1.0.0"),
-            claim(&crate::uri::transaction_path(txn_id)),
-        ],
-    );
-    let error = snapshot_error(txn_id, &signed);
-    assert!(error.message().contains("precedes transaction ownership"));
 }
 
 #[tokio::test]

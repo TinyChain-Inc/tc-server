@@ -7,15 +7,19 @@ use std::time::{Duration, SystemTime};
 
 use hyper::{Body, Client, Request, StatusCode};
 use pathlink::Link;
-use tinychain::auth::{Actor, KeyringActorResolver, RjwtTokenVerifier, Token, wire_claim};
-use tinychain::http::HttpServer;
-use tinychain::replication::ReplicationIssuer;
-use tinychain::{Claim, HostLimits, HostStorage, HttpGateway, ProtocolAuthority, Workspace};
+use tinychain::{
+    Claim, HostLimits, HostStorage, HttpGateway, ProtocolAuthority, Workspace,
+    auth::{Actor, KeyringActorResolver, RjwtActorResolver, RjwtTokenVerifier, Token, wire_claim},
+    http::HttpServer,
+    replication::ReplicationIssuer,
+};
 
 #[path = "support/service.rs"]
 mod service_fixture;
 #[path = "support/runtime.rs"]
 mod test_runtime;
+#[path = "support/subprocess.rs"]
+mod test_subprocess;
 
 #[test]
 fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
@@ -26,8 +30,12 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
         let joining_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let seed_addr = seed_listener.local_addr().unwrap();
         let joining_addr = joining_listener.local_addr().unwrap();
-        let seed = prepare("service-seed").await;
-        let joining = prepare("service-join").await;
+        let mut seed = prepare("service-seed").await;
+        let mut joining = prepare("service-join").await;
+        seed.limits.execution.outbound_requests = 1;
+        joining.limits.execution.outbound_requests = 1;
+        let late_rollback = Arc::new(LateRollback::default());
+        seed.replication = Some(late_rollback.clone());
         let installer = Actor::new("service-installer".into(), rjwt::AlgKind::Falcon512).unwrap();
         let host: Link = "/host".parse().unwrap();
         let keyring = actor_directory(
@@ -166,7 +174,7 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
             }
         }
 
-        exercise_remote_post(seed_addr, joining_addr, &installer, &host).await;
+        exercise_remote_post(seed_addr, joining_addr, &installer, &host, &late_rollback).await;
         assert_replica(seed_addr, &tensor_identity.to_string(), joining_addr).await;
         for member in ["dense", "sparse"] {
             assert_tensor_value(joining_addr, member, 0, 7).await;
@@ -299,6 +307,7 @@ async fn exercise_remote_post(
     joining: SocketAddr,
     installer: &Actor,
     host: &Link,
+    late_rollback: &LateRollback,
 ) {
     use futures::TryStreamExt;
     use pathlink::{PathLabel, label, path_label};
@@ -375,19 +384,19 @@ async fn exercise_remote_post(
 
     // This Service owns no mutable member: its POST must commit work delegated
     // over HTTP, and a later execution error must roll back that remote work.
-    for (method, member, expected, message) in [
+    for (method, member, expected, expected_error) in [
         ("POST", "append_remote", StatusCode::OK, None),
         (
             "POST",
             "fail_remote",
             StatusCode::BAD_REQUEST,
-            Some("BTree insert expects a null key"),
+            Some(tc_error::ErrorKind::BadRequest),
         ),
         (
             "GET",
             "read_remote",
             StatusCode::UNAUTHORIZED,
-            Some("GET execution cannot mutate"),
+            Some(tc_error::ErrorKind::Unauthorized),
         ),
     ] {
         let target = identity.clone().append(label(member));
@@ -417,12 +426,15 @@ async fn exercise_remote_post(
             String::from_utf8_lossy(&body)
         );
 
-        if let Some(message) = message {
-            assert!(
-                String::from_utf8_lossy(&body).contains(message),
-                "{member}: {}",
-                String::from_utf8_lossy(&body)
-            );
+        if let Some(code) = expected_error {
+            let error: tc_error::TCError = destream_json::try_decode(
+                (),
+                futures::stream::iter([Ok::<_, std::io::Error>(body)]),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(error.code(), code, "{member}");
         }
 
         for address in [seed, joining] {
@@ -433,6 +445,95 @@ async fn exercise_remote_post(
             .await
             .expect("remote decision must release its transaction reservations");
         }
+    }
+
+    late_rollback
+        .armed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let response = Client::new()
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{seed}{identity}/fail_remote"))
+                .header(hyper::header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(hyper::header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::timeout(Duration::from_secs(6), late_rollback.delivered.notified())
+        .await
+        .unwrap();
+
+    for address in [seed, joining] {
+        assert_service_count(address, &BTREE.into(), 4).await;
+    }
+}
+
+#[derive(Default)]
+struct LateRollback {
+    armed: std::sync::atomic::AtomicBool,
+    delivered: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl tinychain::replication::ClusterGateway for LateRollback {
+    async fn put(
+        &self,
+        peer: &str,
+        token: &str,
+        txn: &tinychain::TxnHandle,
+        target: &Link,
+        key: tc_ir::Scalar,
+        value: tinychain::State,
+    ) -> tc_error::TCResult<()> {
+        HttpGateway::new()
+            .put(peer, token, txn, target, key, value)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        peer: &str,
+        token: &str,
+        txn: &tinychain::TxnHandle,
+        target: &Link,
+        key: tc_ir::Scalar,
+    ) -> tc_error::TCResult<()> {
+        HttpGateway::new()
+            .delete(peer, token, txn, target, key)
+            .await
+    }
+
+    async fn decide_resource(
+        &self,
+        peer: &str,
+        token: &str,
+        txn: &tinychain::TxnHandle,
+        resource: &pathlink::PathBuf,
+        outcome: tinychain::TransactionOutcome,
+    ) -> tc_error::TCResult<()> {
+        let delayed = outcome == tinychain::TransactionOutcome::Rollback
+            && self.armed.swap(false, std::sync::atomic::Ordering::Relaxed);
+
+        if delayed {
+            tokio::time::sleep_until(txn.expiry_deadline().instant() + Duration::from_millis(20))
+                .await;
+        }
+
+        HttpGateway::new()
+            .decide_resource(peer, token, txn, resource, outcome)
+            .await?;
+
+        if delayed {
+            self.delivered.notify_one();
+        }
+
+        Ok(())
     }
 }
 
@@ -493,6 +594,8 @@ async fn assert_tensor_value(address: SocketAddr, member: &str, index: u64, expe
 }
 
 struct PreparedHost {
+    replication: Option<Arc<dyn tinychain::replication::ClusterGateway>>,
+    limits: HostLimits,
     root: std::path::PathBuf,
     roots: tinychain::ApplicationRoots,
     workspace: Workspace,
@@ -522,11 +625,21 @@ async fn open(label: &str, root: std::path::PathBuf) -> PreparedHost {
         .await
         .expect("application roots");
     let host = Link::from_str("/host").expect("host link");
-    let (protocol, actor) = workspace
-        .load_or_create_protocol_authority(&label.parse().expect("host ID"), host)
+    let protocol = workspace
+        .load_or_create_protocol_authority(&label.parse().expect("host ID"), host.clone())
         .await
         .expect("protocol authority");
+
+    let keyring = KeyringActorResolver::default();
+    ReplicationIssuer::local(&protocol, keyring.clone()).expect("register protocol authority");
+    let actor = keyring
+        .resolve_actor(&host, label)
+        .await
+        .expect("protocol verification actor");
+
     PreparedHost {
+        replication: None,
+        limits: HostLimits::default(),
         root,
         roots,
         workspace,
@@ -670,13 +783,14 @@ async fn start_with_psk(
         )
         .expect("replication issuer"),
     );
-    let limits = HostLimits::default();
     let gateway = HttpGateway::new();
     let services = tinychain::HostServices {
         application_roots: host.roots,
-        replication: Arc::new(gateway.clone()),
+        replication: host
+            .replication
+            .unwrap_or_else(|| Arc::new(gateway.clone())),
         rpc: Arc::new(gateway),
-        resources: tinychain::HostResources::new(limits).unwrap(),
+        resources: tinychain::HostResources::new(host.limits).unwrap(),
         protocol: host.protocol,
         verifier: Arc::new(RjwtTokenVerifier::new(Arc::new(keyring.clone()))),
         actors: keyring,
@@ -974,44 +1088,15 @@ async fn partial_replica_delivery_aborts_on_failed_rollback_and_recovers() {
 
             let root = std::env::temp_dir().join(format!("tc-failed-rollback-{unique}"));
             std::fs::create_dir(&root).unwrap();
-            #[cfg(unix)]
-            let mut child = {
-                let mut command = std::process::Command::new("timeout");
-                command
-                    .args([
-                        "45s",
-                        "sh",
-                        "-c",
-                        "ulimit -c 0; exec \"$@\"",
-                        "rollback-host",
-                    ])
-                    .arg(std::env::current_exe().unwrap());
+            let output = test_subprocess::command(
+                "partial_replica_delivery_aborts_on_failed_rollback_and_recovers",
+                Some("45s"),
+            )
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
 
-                command
-            };
-
-            #[cfg(not(unix))]
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-
-            let output = child
-                .args([
-                    "--exact",
-                    "partial_replica_delivery_aborts_on_failed_rollback_and_recovers",
-                    "--nocapture",
-                ])
-                .env(CHILD, &root)
-                .output()
-                .unwrap();
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-
-                assert_eq!(output.status.signal(), Some(6), "{output:?}");
-            }
-
-            #[cfg(not(unix))]
-            assert!(!output.status.success(), "{output:?}");
+            test_subprocess::assert_aborted(output.status, &output);
 
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("transaction recovery required"),
@@ -1054,8 +1139,10 @@ async fn partial_replica_delivery_aborts_on_failed_rollback_and_recovers() {
     let replica_listener = TcpListener::bind("127.0.0.1:0").expect("replica listener");
     let primary_addr = primary_listener.local_addr().expect("primary address");
     let replica_addr = replica_listener.local_addr().expect("replica address");
-    let primary = open("rollback-primary", root.join("primary")).await;
-    let replica = open("rollback-replica", root.join("replica")).await;
+    let mut primary = open("rollback-primary", root.join("primary")).await;
+    let mut replica = open("rollback-replica", root.join("replica")).await;
+    primary.limits.execution.outbound_requests = 1;
+    replica.limits.execution.outbound_requests = 1;
     let installer =
         Actor::new("rollback-installer".to_string(), rjwt::AlgKind::Falcon512).expect("installer");
 

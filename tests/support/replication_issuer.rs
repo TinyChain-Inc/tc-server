@@ -1,5 +1,5 @@
-use crate::auth::TokenVerifier;
 use super::*;
+use crate::auth::TokenVerifier;
 
 fn issuer(label: &str, keys: Vec<Key<Aes256GcmSiv>>) -> ReplicationIssuer {
     let actor = Actor::new(label.to_string(), rjwt::AlgKind::Falcon512).expect("test actor");
@@ -19,6 +19,7 @@ async fn psk_rotation_accepts_overlap_and_rejects_a_retired_key() {
     let old_client = issuer("old-client", vec![old]);
     let new_client = issuer("new-client", vec![new]);
     let txn_id = TxnId::from_parts(tc_ir::NetworkTime::from_nanos(1), 0);
+    let expires = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
     const RESOURCE: pathlink::PathLabel = pathlink::path_label(&["lib"]);
     let resource = pathlink::Link::from(RESOURCE);
 
@@ -26,8 +27,9 @@ async fn psk_rotation_accepts_overlap_and_rejects_a_retired_key() {
         let identity = client
             .self_identity("http://127.0.0.1:8702".to_string())
             .expect("identity");
+
         let encrypted = client
-            .bootstrap_requests(txn_id, &resource, &identity)
+            .bootstrap_requests(txn_id, expires, &resource, &identity)
             .await
             .expect("bootstrap request")
             .remove(0);
@@ -95,11 +97,13 @@ async fn psk_rotation_accepts_overlap_and_rejects_a_retired_key() {
     let identity = old_client
         .self_identity("http://127.0.0.1:8703".to_string())
         .expect("identity");
+
     let encrypted = old_client
-        .bootstrap_requests(txn_id, &resource, &identity)
+        .bootstrap_requests(txn_id, expires, &resource, &identity)
         .await
         .expect("bootstrap request")
         .remove(0);
+
     assert!(
         rotated
             .open_request(txn_id, &encrypted.0, &encrypted.1)

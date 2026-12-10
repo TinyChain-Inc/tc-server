@@ -1,11 +1,12 @@
 use freqfs::Cache;
-use tc_collection::btree::BTreeColumnSchema;
-use tc_collection::collection::CollectionSchema;
-use tc_collection::{Collection, StorageContext};
+use tc_collection::{
+    Collection, StorageContext, btree::BTreeColumnSchema, collection::CollectionSchema,
+};
 use tc_ir::{Public, Scalar, Transact};
 use tc_value::{NumberType, Value, ValueType};
 
 use super::ApplicationBlock;
+use crate::Definition;
 
 #[test]
 fn native_history_can_exceed_the_application_body_limit_and_reopen() {
@@ -93,12 +94,10 @@ fn application_formats_enforce_their_limits_during_save() {
         );
 
         drop(module);
-        let manifest = ApplicationBlock::Manifest(
+        let manifest = ApplicationBlock::Manifest(Box::new(Definition(
             "/service/test/limit/1.0.0".parse().unwrap(),
-            Box::new(Scalar::from(Value::String(
-                "\u{0001}".repeat(11 * 1024 * 1024),
-            ))),
-        );
+            Scalar::from(Value::String("\u{0001}".repeat(11 * 1024 * 1024))),
+        )));
 
         let mut file = tokio::fs::File::create(path.join("manifest.json"))
             .await
@@ -132,10 +131,10 @@ fn application_membership_stops_at_native_chain_storage() {
             .create_file(
                 txn.id(),
                 "manifest.json".parse().unwrap(),
-                ApplicationBlock::Manifest(
+                ApplicationBlock::Manifest(Box::new(Definition(
                     "/service/test/state/1.0.0".parse().unwrap(),
-                    Box::new(Scalar::Map(Default::default())),
-                ),
+                    Scalar::Map(Default::default()),
+                ))),
             )
             .await
             .unwrap();
@@ -158,7 +157,6 @@ fn application_membership_stops_at_native_chain_storage() {
             vec![BTreeColumnSchema {
                 name: "key".into(),
                 dtype: ValueType::Number(NumberType::Number),
-                max_size: None,
             }]
             .try_into()
             .unwrap(),
@@ -168,14 +166,9 @@ fn application_membership_stops_at_native_chain_storage() {
             .await
             .unwrap();
 
-        let chain = tc_chain::SyncChain::create(
-            subject,
-            wal.clone(),
-            values,
-            8,
-        )
-        .await
-        .unwrap();
+        let chain = tc_chain::SyncChain::create(subject, wal.clone(), values, 8)
+            .await
+            .unwrap();
 
         let state = crate::State::from(chain.clone());
         state
@@ -252,7 +245,7 @@ fn application_membership_stops_at_native_chain_storage() {
             .unwrap();
 
         assert!(
-            matches!(&count, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::Number(n) if n.to_string() == "1")))
+            matches!(&count, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
         );
     });
 }
@@ -260,7 +253,7 @@ fn application_membership_stops_at_native_chain_storage() {
 #[test]
 fn application_tensor_payloads_and_sparse_index_reopen_with_recorded_types() {
     crate::test_runtime::run(|| async {
-        use tc_collection::tensor::{Tensor, TensorSchema};
+        use tc_collection::tensor::TensorSchema;
 
         let txn = crate::txn::test_txn("native-tensor-storage").await;
         let path = crate::txn::test_path("native-tensor-application");
@@ -275,13 +268,16 @@ fn application_tensor_payloads_and_sparse_index_reopen_with_recorded_types() {
         )
         .unwrap();
 
-        let tensor = Tensor::<crate::TxnHandle>::create(
+        let collection = Collection::<crate::TxnHandle>::create(
             cache().load(path.clone()).unwrap(),
-            schema.clone(),
-            2,
+            CollectionSchema::Tensor(schema.clone()),
         )
         .await
         .unwrap();
+
+        let Collection::Tensor(tensor) = collection else {
+            unreachable!()
+        };
 
         for key in 0..64u64 {
             tensor
@@ -293,9 +289,16 @@ fn application_tensor_payloads_and_sparse_index_reopen_with_recorded_types() {
         tensor.commit(txn.id()).await.unwrap();
         tensor.finalize(&txn.id()).await.unwrap();
         drop(tensor);
-        let tensor = Tensor::<crate::TxnHandle>::load(cache().load(path.clone()).unwrap(), schema)
-            .await
-            .unwrap();
+        let collection = Collection::<crate::TxnHandle>::load(
+            cache().load(path.clone()).unwrap(),
+            CollectionSchema::Tensor(schema),
+        )
+        .await
+        .unwrap();
+
+        let Collection::Tensor(tensor) = collection else {
+            unreachable!()
+        };
 
         assert_eq!(
             tensor
@@ -316,9 +319,12 @@ fn application_tensor_payloads_and_sparse_index_reopen_with_recorded_types() {
         .unwrap();
 
         assert!(
-            Tensor::<crate::TxnHandle>::load(cache().load(path).unwrap(), wrong)
-                .await
-                .is_err()
+            Collection::<crate::TxnHandle>::load(
+                cache().load(path).unwrap(),
+                CollectionSchema::Tensor(wrong),
+            )
+            .await
+            .is_err()
         );
     });
 }
@@ -331,10 +337,10 @@ fn cold_reads_admit_long_values_and_short_modules() {
         let mut cases = vec![
             (
                 "manifest.json",
-                ApplicationBlock::Manifest(
+                ApplicationBlock::Manifest(Box::new(Definition(
                     "/lib/test/allocation/1.0.0".parse().unwrap(),
-                    Box::new(Value::from("x".repeat(128 * 1024)).into()),
-                ),
+                    Value::from("x".repeat(128 * 1024)).into(),
+                ))),
                 64 * 1024 * 1024,
             ),
             (
@@ -383,8 +389,8 @@ fn cold_reads_admit_long_values_and_short_modules() {
                 let file = root.read().await.get_file(name).unwrap().clone();
                 let actual = file.read::<ApplicationBlock>().await.unwrap();
                 match (&expected, &*actual) {
-                    (ApplicationBlock::Manifest(a, b), ApplicationBlock::Manifest(c, d)) => {
-                        assert_eq!((a, b), (c, d))
+                    (ApplicationBlock::Manifest(a), ApplicationBlock::Manifest(b)) => {
+                        assert_eq!((&a.0, &a.1), (&b.0, &b.1))
                     }
                     (ApplicationBlock::Module(a), ApplicationBlock::Module(b)) => assert_eq!(a, b),
                     (

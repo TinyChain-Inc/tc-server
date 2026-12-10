@@ -49,6 +49,8 @@ has a fresh host request deadline; cleanup failure is fatal. Projection retains 
 resources but cannot undo commit. The transaction contract owns these policies.
 
 Installation and exact Service deletion use the namespace root as coordinator.
+Reinstalling an existing identity compares structural digests of the immutable
+definitions. The live collection state has its own replication digest.
 Structural work reserves descendant admission and rejects already-enlisted
 owners or affected replica identities that differ from the namespace's. The
 removed Service cannot become its deletion coordinator.
@@ -108,11 +110,11 @@ Joining uses the existing authenticated exact-resource bootstrap and transaction
 membership. The joining host supplies signed ownership inside the encrypted
 bootstrap request; the seed extends it with leadership, which the joiner validates
 before adoption. Both use the same transaction owner and ID. The resolved Cluster
-stages membership and delegates native snapshot restoration to its Service before
+stages membership and delegates collection replacement to its Service before
 collecting the membership for convergence. Definitions must match.
 The authenticated source hash and every native member snapshot share that
 ID. Snapshots use streamed State codecs and
-Chain's native transactional restoration. The resulting aggregate hash must match
+Chain's transactional replacement API. The resulting aggregate hash must match
 before membership and readiness are published. Deadline, cancellation, schema,
 and integrity failures prevent successful joining; a reachable endpoint alone is
 not authority.

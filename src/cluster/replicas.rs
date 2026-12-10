@@ -5,13 +5,16 @@ use base64::Engine as _;
 use pathlink::PathSegment;
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::{DeleteHandler, GetHandler, Handler, PutHandler, Route, Scalar, Transact, TxnId};
+use tc_ir::{DeleteHandler, GetHandler, Handler, PutHandler, Scalar, Transact, TxnId};
 
 use super::{AsyncHash, Cluster, Participation};
 
-pub(super) struct ReplicaHandler<'a, T> {
-    pub(super) cluster: &'a Cluster<T>,
-    pub(super) endpoint: Option<String>,
+type ReplicaPreflight<T> = fn(&Cluster<T>, TxnId) -> futures::future::BoxFuture<'_, TCResult<()>>;
+
+struct ReplicaHandler<'a, T> {
+    cluster: &'a Cluster<T>,
+    endpoint: Option<String>,
+    preflight: Option<ReplicaPreflight<T>>,
 }
 
 impl<T> Cluster<T> {
@@ -111,29 +114,8 @@ impl<T> Cluster<T> {
         key: Scalar,
         value: Option<crate::State>,
     ) -> TCResult<crate::replication::Fanout> {
-        match value {
-            Some(value) => {
-                crate::replication::forward_put_to_peers(
-                    peers,
-                    txn,
-                    target,
-                    key,
-                    value,
-                    self.gateway.as_ref(),
-                )
-                .await
-            }
-            None => {
-                crate::replication::forward_delete_to_peers(
-                    peers,
-                    txn,
-                    target,
-                    key,
-                    self.gateway.as_ref(),
-                )
-                .await
-            }
-        }
+        crate::replication::forward_write(peers, txn, target, key, value, self.gateway.as_ref())
+            .await
     }
 
     async fn accept_write_fanout(
@@ -154,16 +136,17 @@ impl<T> Cluster<T> {
             let target = replicas_link(&self.path);
             let delivered = evictions.delivered().clone();
             for endpoint in evictions.into_failed() {
-                let removal = crate::replication::forward_delete_to_peers(
+                let removal = crate::replication::forward_write(
                     &delivered,
                     txn,
                     &target,
                     Scalar::from(tc_value::Value::from(endpoint)),
+                    None,
                     self.gateway.as_ref(),
                 )
                 .await?;
 
-                removal.complete("failed to propagate replica eviction")?;
+                removal.complete()?;
             }
         }
 
@@ -191,17 +174,27 @@ impl<T> Cluster<T> {
     }
 
     /// Resolve decision authority without admitting another application call.
-    async fn decision_participant(&self, txn: &crate::TxnHandle) -> TCResult<Arc<Participation>>
+    async fn decision_participant(
+        &self,
+        txn: &crate::TxnHandle,
+        outcome: crate::TransactionOutcome,
+    ) -> TCResult<(Arc<Participation>, Arc<crate::txn::ProtocolSnapshot>)>
     where
         T: Clone,
     {
-        let mut claims = txn
-            .protocol_snapshot()
-            .ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
+        let proof = || {
+            let claims = txn
+                .protocol_snapshot()
+                .ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
 
-        if !claims.locked {
-            return Err(TCError::conflict("inconsistent transaction decision"));
-        }
+            if claims.decision != Some(outcome) {
+                return Err(TCError::conflict("inconsistent transaction decision"));
+            }
+
+            Ok(claims)
+        };
+
+        let mut claims = proof()?;
 
         let owner = claims
             .owner
@@ -221,9 +214,14 @@ impl<T> Cluster<T> {
                 participant.seal()?;
                 // Membership access awaited; refresh authority before validating
                 // the winning entry. Existing participation needs no reparse.
-                claims = txn
-                    .protocol_snapshot()
-                    .ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
+                claims = proof()?;
+                if claims.owner.as_ref() != Some(&participant.owner)
+                    || claims.leaders.get(&self.path) != Some(&participant.leader)
+                {
+                    return Err(TCError::unauthorized(
+                        "decision authority changed during replica verification",
+                    ));
+                }
 
                 self.participation
                     .lock()
@@ -246,7 +244,7 @@ impl<T> Cluster<T> {
             ));
         }
 
-        Ok(participant)
+        Ok((participant, claims))
     }
 
     pub(crate) async fn decide(
@@ -259,16 +257,7 @@ impl<T> Cluster<T> {
     {
         use futures::{StreamExt, TryStreamExt};
 
-        let participant = self.decision_participant(txn).await?;
-
-        let claims = txn
-            .protocol_snapshot()
-            .ok_or_else(|| TCError::unauthorized("missing decision authority"))?;
-
-        if !claims.locked || claims.decision.is_some_and(|previous| previous != outcome) {
-            return Err(TCError::conflict("inconsistent transaction decision"));
-        }
-
+        let (participant, claims) = self.decision_participant(txn, outcome).await?;
         let dependencies = participant.seal()?;
         let leads = participant.leader
             == (
@@ -289,8 +278,9 @@ impl<T> Cluster<T> {
                 .ok_or_else(|| TCError::conflict("resource leader has no replica endpoint"))?;
 
             let token = txn.raw_token().expect("locked owner decision");
+            let _permit = txn.admit_outbound().await?;
             self.gateway
-                .decide_resource(&leader.endpoint, &token, txn, &self.path, outcome.commits())
+                .decide_resource(&leader.endpoint, &token, txn, &self.path, outcome)
                 .await?;
         }
 
@@ -314,21 +304,16 @@ impl<T> Cluster<T> {
                     async move {
                         if let Some(host) = target.host() {
                             let peer = crate::replication::normalize_peer(&host.to_string())?;
+                            let _permit = branch.admit_outbound().await?;
                             self.gateway
-                                .decide_resource(
-                                    &peer,
-                                    token,
-                                    branch,
-                                    target.path(),
-                                    outcome.commits(),
-                                )
+                                .decide_resource(&peer, token, branch, target.path(), outcome)
                                 .await
                         } else {
                             branch.decide_local(&target, outcome).await
                         }
                     }
                 })
-                .buffered(8);
+                .buffer_unordered(crate::replication::FANOUT_CONCURRENCY);
 
             while deliveries.try_next().await?.is_some() {}
 
@@ -336,7 +321,7 @@ impl<T> Cluster<T> {
                 &self.replica_endpoints(txn.id()).await?,
                 &branch,
                 &self.path,
-                outcome.commits(),
+                outcome,
                 self.gateway.as_ref(),
             )
             .await?;
@@ -379,134 +364,29 @@ impl<T> Cluster<T> {
                 self.path,
             )));
         }
-        let outcome = match method {
-            tc_ir::Method::Put => crate::txn::TransactionOutcome::Commit,
-            tc_ir::Method::Delete => crate::txn::TransactionOutcome::Rollback,
-            _ => {
-                return Err(TCError::conflict(
-                    "a locked transaction accepts only bodyless PUT or DELETE",
-                ));
-            }
-        };
+
+        let outcome = crate::TransactionOutcome::from_method(method).ok_or_else(|| {
+            TCError::conflict("a locked transaction accepts only bodyless PUT or DELETE")
+        })?;
+
         self.decide(txn, outcome).await?;
         Ok(true)
     }
 }
 
-impl<T> Route<crate::State> for Cluster<T>
-where
-    T: Route<crate::State> + AsyncHash,
-{
-    fn route<'a>(
+impl<T: AsyncHash> Cluster<T> {
+    pub(super) fn replica_handler<'a>(
         &'a self,
         path: &[PathSegment],
+        preflight: Option<ReplicaPreflight<T>>,
     ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
-        if path
-            .first()
-            .is_some_and(|segment| segment.as_str() == super::REPLICAS)
-        {
-            return (path.len() <= 2).then(|| {
-                Box::new(ReplicaHandler {
-                    cluster: self,
-                    endpoint: path.get(1).map(|segment| segment.as_str().to_string()),
-                }) as Box<dyn Handler<'a, crate::State>>
-            });
-        }
-        let leaf = self.state.route(path)?;
-        // Executable Service members mutate this exact resource. Definition-only
-        // applications and directory membership retain their existing owners.
-        if !path.is_empty()
-            && self
-                .path
-                .first()
-                .is_some_and(|kind| kind.as_str() == "service")
-        {
-            let mut target = pathlink::Link::from(self.path.clone());
-            for segment in path {
-                target = target.append(segment.clone());
-            }
-            Some(Box::new(ServiceMutation {
+        (path.len() <= 2).then(|| {
+            Box::new(ReplicaHandler {
                 cluster: self,
-                target,
-                leaf,
-            }))
-        } else {
-            Some(leaf)
-        }
-    }
-}
-
-/// V1's replication boundary, retaining the selected native verb instead of
-/// routing it again. A participant's `replicate` call deliberately does not forward.
-struct ServiceMutation<'a, T> {
-    cluster: &'a Cluster<T>,
-    target: pathlink::Link,
-    leaf: Box<dyn Handler<'a, crate::State> + 'a>,
-}
-
-impl<'a, T: AsyncHash> Handler<'a, crate::State> for ServiceMutation<'a, T> {
-    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        self.leaf.get()
-    }
-
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        self.leaf.post()
-    }
-
-    fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let Self {
-            cluster,
-            target,
-            leaf,
-        } = *self;
-        let put = leaf.put()?;
-        Some(Box::new(move |txn, key, value| {
-            Box::pin(async move {
-                if !txn.may_mutate(&cluster.path.clone().into(), cluster.path()) {
-                    return Err(TCError::unauthorized("unauthorized Service mutation"));
-                }
-
-                let peers = cluster.replication_peers(txn).await?;
-                put(txn, key.clone(), value.clone()).await?;
-
-                cluster
-                    .replicate(txn, &peers, &target, key, Some(value))
-                    .await
-            })
-        }))
-    }
-
-    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let Self {
-            cluster,
-            target,
-            leaf,
-        } = *self;
-        let delete = leaf.delete()?;
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                if !txn.may_mutate(&cluster.path.clone().into(), cluster.path()) {
-                    return Err(TCError::unauthorized("unauthorized Service mutation"));
-                }
-
-                let peers = cluster.replication_peers(txn).await?;
-                delete(txn, key.clone()).await?;
-
-                cluster.replicate(txn, &peers, &target, key, None).await
-            })
-        }))
+                endpoint: path.get(1).map(|segment| segment.as_str().to_string()),
+                preflight,
+            }) as Box<dyn Handler<'a, crate::State>>
+        })
     }
 }
 
@@ -548,15 +428,21 @@ where
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
                 let endpoint = replica_key(self.endpoint.as_deref(), key)?;
-                let replicas = self.cluster.replica_snapshot(txn.id()).await?;
                 match endpoint {
-                    Some(endpoint) => replicas
-                        .into_iter()
-                        .find(|replica| replica.endpoint == endpoint)
-                        .map(replica_state)
+                    Some(endpoint) => self
+                        .cluster
+                        .replicas
+                        .get(txn.id(), &endpoint)
+                        .await?
+                        .map(|replica| replica_state(replica.clone()))
                         .ok_or_else(|| TCError::not_found(endpoint)),
                     None => Ok(crate::State::Tuple(
-                        replicas.into_iter().map(replica_state).collect(),
+                        self.cluster
+                            .replica_snapshot(txn.id())
+                            .await?
+                            .into_iter()
+                            .map(replica_state)
+                            .collect(),
                     )),
                 }
             })
@@ -585,6 +471,11 @@ where
                     .ok_or_else(|| TCError::bad_request("replica PUT requires an endpoint key"))?;
                 let (host, actor_id, algorithm, public_key_b64, expected_hash) =
                     replica_value(value)?;
+
+                if let Some(preflight) = self.preflight {
+                    preflight(self.cluster, txn.id()).await?;
+                }
+
                 let actual_hash = self.cluster.state.hash(txn).await?;
                 if hex::encode(actual_hash) != expected_hash {
                     return Err(TCError::conflict(
@@ -645,6 +536,7 @@ where
 
                 let endpoint = replica_key(self.endpoint.as_deref(), key)?
                     .ok_or_else(|| TCError::bad_request("replica DELETE requires an endpoint"))?;
+
                 if self
                     .cluster
                     .replicas
@@ -654,6 +546,10 @@ where
                     .is_none()
                 {
                     return Ok(());
+                }
+
+                if let Some(preflight) = self.preflight {
+                    preflight(self.cluster, txn.id()).await?;
                 }
 
                 let peers = self.cluster.replication_peers(txn).await?;

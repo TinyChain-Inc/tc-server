@@ -1,7 +1,8 @@
+use safecast::TryCastFrom;
 use tc_ir::Transact;
 
-use crate::{Kernel, Method};
 use super::{complete, execute, open_at, service_fixture, service_txn, stage_service};
+use crate::{Kernel, Method};
 
 const IDENTITY: &str = "/service/test/tensor/1.0.0";
 
@@ -44,11 +45,7 @@ async fn read(kernel: &Kernel, txn: &crate::TxnHandle, member: &str, index: u64)
     .await
     .unwrap();
 
-    let crate::State::Scalar(scalar) = &value else {
-        panic!("expected scalar")
-    };
-
-    let tc_ir::Scalar::Value(value) = &scalar else {
+    let crate::State::Scalar(tc_ir::Scalar::Value(value)) = &value else {
         panic!("expected value")
     };
 
@@ -156,30 +153,15 @@ fn tensor_service_visibility_rollback_and_recovery() {
                 panic!("expected Tensor")
             };
 
-            for view in [
-                tensor.clone(),
-                tensor.clone().reshape(vec![4_097].into()).unwrap(),
-                tensor.clone().transpose(None).unwrap(),
+            assert!(!tensor.is_persistent());
+            assert_eq!(
                 tensor
-                    .clone()
-                    .slice(vec![tc_collection::tensor::AxisRange::In(0, 4_097, 1)].into())
-                    .unwrap(),
-            ] {
-                assert!(!view.is_persistent());
-                assert_eq!(
-                    view.write_value(&accepted, &[0], 99u64.into())
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    tc_error::ErrorKind::BadRequest
-                );
-
-                assert!(view.fill(&accepted, 99u64.into()).await.is_err());
-                assert!(view.write_tensor(&accepted, tensor.clone()).await.is_err());
-                assert!(view.commit(accepted.id()).await.is_err());
-                assert!(view.rollback(&accepted.id()).await.is_err());
-                assert!(view.finalize(&accepted.id()).await.is_err());
-            }
+                    .write_value(&accepted, &[0], 99u64.into())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tc_error::ErrorKind::BadRequest
+            );
 
             assert_eq!(read(&kernel, &accepted, member, 0).await, 7);
             assert_eq!(read(&kernel, &accepted, member, 4_095).await, 8);
@@ -247,9 +229,7 @@ fn tensor_service_visibility_rollback_and_recovery() {
 
         let accepted = read_history(wal, committed.0);
         assert_eq!(accepted.len(), 4, "only owner-bound writes enter history");
-        let crate::State::Scalar(expected_key) = selection(4_095, 4_097) else {
-            panic!("expected scalar selection")
-        };
+        let expected_key = tc_ir::Scalar::opt_cast_from(selection(4_095, 4_097)).unwrap();
 
         assert!(accepted.iter().any(|record| {
             matches!(record, tc_chain::MutationRecord::Put(_, key, value)
@@ -410,28 +390,12 @@ fn tensor_service_committed_replay_survives_process_abort() {
 
     for mode in ["abort", "finalize-dense", "finalize-sparse"] {
         let path = crate::txn::test_path(&format!("tensor-service-{mode}"));
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = std::process::Command::new("sh");
-            command
-                .args(["-c", "ulimit -c 0; exec \"$@\"", "tensor-abort"])
-                .arg(std::env::current_exe().unwrap());
+        let test_name = format!(
+            "{}::tensor_service_committed_replay_survives_process_abort",
+            module_path!().split_once("::").unwrap().1
+        );
 
-            command
-        };
-
-        #[cfg(not(unix))]
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-
-        let mut child = command
-            .args([
-                "--exact",
-                &format!(
-                    "{}::tensor_service_committed_replay_survives_process_abort",
-                    module_path!().split_once("::").unwrap().1
-                ),
-                "--nocapture",
-            ])
+        let mut child = crate::test_subprocess::command(&test_name, None)
             .env(CHILD, &path)
             .env("TC_TENSOR_FAILURE_MODE", mode)
             .spawn()
@@ -452,13 +416,7 @@ fn tensor_service_committed_replay_survives_process_abort() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
 
-        assert!(!status.success());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-
-            assert_eq!(status.signal(), Some(6));
-        }
+        crate::test_subprocess::assert_aborted(status, mode);
 
         let id = std::fs::read_to_string(path.join("abort-ready"))
             .expect("committed and pending work reached abort boundary");

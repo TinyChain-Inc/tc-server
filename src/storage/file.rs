@@ -5,11 +5,11 @@ use std::sync::Arc;
 use freqfs::{FileLoad, FileSave};
 use futures::StreamExt;
 use get_size::GetSize;
-use pathlink::Link;
 use safecast::AsType;
-use tc_ir::Scalar;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
+
+use crate::literal::Definition;
 
 const MAX_APPLICATION_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -27,7 +27,7 @@ fn application_size(size: u64, additional: u64) -> io::Result<u64> {
 #[derive(Clone)]
 pub enum ApplicationBlock {
     // Keep manifest graphs out of every native collection/history block's inline size.
-    Manifest(Link, Box<Scalar>),
+    Manifest(Box<Definition>),
     Module(Arc<[u8]>),
     Collection(tc_collection::PersistentFile),
     Chain(tc_chain::ChainFile),
@@ -54,8 +54,10 @@ tc_collection::delegate_collection_files!(ApplicationBlock, Collection);
 impl GetSize for ApplicationBlock {
     fn get_heap_size(&self) -> usize {
         match self {
-            Self::Manifest(identity, definition) => {
-                identity.get_heap_size() + definition.get_heap_size()
+            Self::Manifest(definition) => {
+                std::mem::size_of::<Definition>()
+                    + definition.0.get_heap_size()
+                    + definition.1.get_heap_size()
             }
             Self::Module(bytes) => bytes.len() + 2 * std::mem::size_of::<usize>(),
             Self::Collection(file) => file.get_heap_size(),
@@ -82,16 +84,10 @@ impl FileLoad for ApplicationBlock {
         }
 
         match path.file_name().and_then(|name| name.to_str()) {
-            Some("manifest.json") => {
-                let crate::literal::Definition(identity, definition) =
-                    destream_json::try_decode((), ReaderStream::new(file))
-                        .await
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                        })?;
-
-                Ok(Self::Manifest(identity, Box::new(definition)))
-            }
+            Some("manifest.json") => destream_json::try_decode((), ReaderStream::new(file))
+                .await
+                .map(|definition| Self::Manifest(Box::new(definition)))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string())),
             Some("module.wasm") => {
                 let mut bytes = Vec::with_capacity(metadata.len() as usize);
                 file.read_to_end(&mut bytes).await?;
@@ -125,13 +121,8 @@ impl FileSave for ApplicationBlock {
         let result = match self {
             Self::Collection(value) => value.save(file).await,
             Self::Chain(value) => value.save(file).await,
-            Self::Manifest(identity, definition) => {
-                let definition = destream::en::MapStream::from(futures::stream::iter([(
-                    identity.to_string(),
-                    definition,
-                )]));
-
-                let mut encoded = destream_json::encode(definition).map_err(|error| {
+            Self::Manifest(definition) => {
+                let mut encoded = destream_json::encode(definition.as_ref()).map_err(|error| {
                     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
                 })?;
 

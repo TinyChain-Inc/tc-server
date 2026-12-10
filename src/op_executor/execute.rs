@@ -2,14 +2,14 @@ use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
 use tc_ir::OpDef;
 
-use crate::State;
 use super::executor::Executor;
+use crate::State;
 
 pub(crate) async fn execute(
     txn: &crate::txn::TxnHandle,
     op: OpDef,
     args: State,
-    self_state: Option<State>,
+    self_state: Option<std::sync::Arc<State>>,
 ) -> TCResult<State> {
     op.validate()?;
     let returns_value = matches!(&op, OpDef::Get(_) | OpDef::Post(_));
@@ -52,6 +52,8 @@ pub(crate) async fn execute(
     let result = Executor::new_with_self(txn, data, form, self_state)?
         .capture(capture)
         .await?;
+
+    result.check_depth()?;
     Ok(if returns_value {
         result
     } else {

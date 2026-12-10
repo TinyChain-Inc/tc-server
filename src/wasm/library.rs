@@ -1,9 +1,9 @@
 use async_hash::{Digest as _, Sha256};
 use bytes::Bytes;
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use pathlink::PathSegment;
 use tc_error::{TCError, TCResult};
-use tc_ir::{IntoView, Scalar};
+use tc_ir::Scalar;
 use wasmtime::{Func, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use super::manifest::{RouteBinding, decode_entry};
@@ -71,7 +71,7 @@ impl<'a> tc_ir::Handler<'a, crate::State> for WasmRoute<'a> {
     {
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
-                let view = crate::State::from(key).into_view(txn.clone()).await?;
+                let view = txn.view(crate::State::from(key), txn.deadline()).await?;
                 let body = encode_guest_json(view, txn.request_body_limit()).await?;
                 let txn_id = txn.id().to_string();
                 let bytes = self
@@ -381,23 +381,25 @@ async fn encode_guest_json<T>(value: T, bound: usize) -> TCResult<Vec<u8>>
 where
     T: for<'en> destream::en::IntoStream<'en>,
 {
-    destream_json::encode(value)
-        .map_err(|error| TCError::bad_request(error.to_string()))?
-        .map_err(|error| TCError::bad_request(error.to_string()))
-        .try_fold(Vec::new(), |mut bytes, chunk| async move {
-            if bytes.len().saturating_add(chunk.len()) > bound {
-                return Err(TCError::payload_too_large(
-                    "WASM request exceeds its ABI bound",
-                    tc_error::Pressure::new(
-                        "/host/resource/wasm/request",
-                        tc_error::PressureReason::QuotaExceeded,
-                    ),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-            Ok(bytes)
-        })
-        .await
+    let encode_error = |error| TCError::bad_request(format!("{error}"));
+    let mut stream = destream_json::encode(value).map_err(encode_error)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(encode_error)?;
+        if chunk.len() > bound - bytes.len() {
+            return Err(TCError::payload_too_large(
+                "WASM request exceeds its ABI bound",
+                tc_error::Pressure::new(
+                    pathlink::path_label(&["host", "resource", "wasm", "request"]).to_string(),
+                    tc_error::PressureReason::QuotaExceeded,
+                ),
+            ));
+        }
+
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(bytes)
 }
 
 fn checked_memory_range(

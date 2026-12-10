@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pathlink::Link;
-
-use tinychain::auth::{Actor, KeyringActorResolver, RjwtTokenVerifier};
+use tinychain::auth::{KeyringActorResolver, RjwtTokenVerifier};
 use tinychain::http::HttpServer;
 use tinychain::replication::{ReplicationIssuer, parse_psk_keys};
 
@@ -71,17 +70,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keyring =
         bootstrap_trusted_installers(KeyringActorResolver::default(), &trusted_installers)?;
     let keys = parse_psk_keys(&config.psk_keys)?;
-    let (protocol_authority, replication_actor) = workspace
-        .load_or_create_protocol_authority(&config.host_id, host.clone())
+    let protocol_authority = workspace
+        .load_or_create_protocol_authority(&config.host_id, host)
         .await?;
-    let replication_actor_id = replication_actor.id().clone();
-    keyring.insert(
-        host.clone(),
-        Actor::with_verifying_key(
-            replication_actor_id.clone(),
-            replication_actor.verifying_key(),
-        ),
-    )?;
+
     let issuer = Arc::new(ReplicationIssuer::new(
         Arc::new(protocol_authority.clone()),
         keys.clone(),

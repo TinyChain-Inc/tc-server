@@ -3,16 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use futures::stream::FuturesUnordered;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use pathlink::Link;
-use tc_error::TCError;
+use tc_error::{TCError, TCResult};
 use tc_ir::{IntoView, Transaction, TxnId};
 use tokio::sync::{mpsc, oneshot};
 use umask::Mode;
 
 use crate::Claim;
-use crate::auth::{AuthContext, SignedToken, Token};
+use crate::auth::{AuthContext, SignedToken};
 
 fn execution_unavailable(message: impl std::fmt::Display) -> TCError {
     TCError::resource_unavailable(
@@ -27,8 +26,27 @@ enum ExecutionScope {
     Application(Arc<crate::txn::DependencyScope>),
 }
 
-struct ClaimContext {
-    signed: Option<Arc<SignedToken>>,
+#[derive(Clone, Default)]
+pub(super) struct ClaimContext(Option<(Arc<SignedToken>, Arc<super::ProtocolSnapshot>)>);
+
+impl ClaimContext {
+    pub(super) fn verified(
+        id: TxnId,
+        token: Arc<SignedToken>,
+    ) -> TCResult<(Self, Arc<super::ProtocolSnapshot>)> {
+        let snapshot = Arc::new(super::validate_signed_token(id, &token)?);
+        Ok((Self(Some((token, Arc::clone(&snapshot)))), snapshot))
+    }
+
+    fn snapshot(&self) -> Option<Arc<super::ProtocolSnapshot>> {
+        self.0.as_ref().map(|(_, snapshot)| Arc::clone(snapshot))
+    }
+
+    pub(super) fn is_rollback(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(_, claims)| claims.decision == Some(super::TransactionOutcome::Rollback))
+    }
 }
 
 /// Transaction authority and retained storage lifetime. Clones delay expiry
@@ -50,6 +68,7 @@ pub struct TxnHandle {
     workspace_path: Vec<String>,
     deadline: crate::Deadline,
     expires: tokio::time::Instant,
+    cutoff: tokio::time::Instant,
     activity: Arc<[tokio_util::task::task_tracker::TaskTrackerToken]>,
     graph_admitted: bool,
     execution_budget: Arc<AtomicUsize>,
@@ -80,17 +99,24 @@ impl TxnHandle {
         id: TxnId,
         server: super::TxnServer,
         kernel: Arc<crate::kernel::KernelInner>,
-        context: Option<(&AuthContext, bool)>,
+        context: Option<(&AuthContext, bool, ClaimContext)>,
         autocommit: bool,
-        expires: tokio::time::Instant,
+        (expires, cutoff): (tokio::time::Instant, tokio::time::Instant),
         activity: tokio_util::task::task_tracker::TaskTrackerToken,
     ) -> Self {
-        let read_only = context.is_some_and(|(_, read_only)| read_only);
-        let context = context.map(|(auth, _)| auth);
-        let mut auth_context = context.cloned();
+        let (mut auth_context, read_only, claims) = context
+            .map(|(auth, read_only, claims)| (Some(auth.clone()), read_only, claims))
+            .unwrap_or_default();
+
         if let Some(context) = auth_context.as_mut() {
             context.take_signed();
         }
+
+        let until = if claims.is_rollback() {
+            cutoff
+        } else {
+            expires
+        };
 
         Self {
             id,
@@ -98,21 +124,16 @@ impl TxnHandle {
             kernel,
             scope: ExecutionScope::Host,
             auth_context,
-            protocol_claims: Arc::new(parking_lot::Mutex::new(ClaimContext {
-                signed: if autocommit {
-                    None
-                } else {
-                    context.and_then(AuthContext::signed).cloned()
-                },
-            })),
+            protocol_claims: Arc::new(parking_lot::Mutex::new(claims)),
             // Returning to the owning host does not turn a dependency into its caller.
             autocommit,
             recovering: false,
             read_only,
             participant: None,
             workspace_path: Vec::new(),
-            deadline: crate::Deadline::at(server.resources().deadline().instant().min(expires)),
+            deadline: crate::Deadline::at(server.resources().deadline().instant().min(until)),
             expires,
+            cutoff,
             activity: Arc::from([activity]),
             graph_admitted: false,
             execution_budget: Arc::new(AtomicUsize::new(
@@ -132,6 +153,15 @@ impl TxnHandle {
         }
     }
 
+    pub(crate) fn check_request(&self) -> TCResult<()> {
+        let now = tokio::time::Instant::now();
+        if now < self.expires || (now < self.cutoff && self.protocol_claims.lock().is_rollback()) {
+            Ok(())
+        } else {
+            Err(TCError::conflict("transaction has expired"))
+        }
+    }
+
     /// Acquire an owned view within the projection budget and fixed expiry.
     /// Adapters retain the same budget through encoding and foreign conversion.
     pub async fn view(
@@ -141,6 +171,7 @@ impl TxnHandle {
     ) -> tc_error::TCResult<tc_state::StateView> {
         self.check_active()?;
         deadline.check()?;
+        state.check_depth()?;
         let view = state.into_view(self.clone()).await?;
         self.check_active()?;
         deadline.check()?;
@@ -189,12 +220,8 @@ impl TxnHandle {
         Ok(())
     }
 
-    pub(crate) fn protocol_snapshot(&self) -> Option<super::token::ProtocolSnapshot> {
-        self.protocol_claims
-            .lock()
-            .signed
-            .as_deref()
-            .and_then(|token| crate::txn::protocol_snapshot(self.id, token).ok())
+    pub(crate) fn protocol_snapshot(&self) -> Option<Arc<super::ProtocolSnapshot>> {
+        self.protocol_claims.lock().snapshot()
     }
 
     pub(crate) fn is_locked(&self) -> bool {
@@ -208,17 +235,17 @@ impl TxnHandle {
 
     #[cfg(feature = "http-client")]
     pub(crate) fn claim_owner(&self) -> tc_error::TCResult<()> {
-        if self
-            .protocol_snapshot()
-            .and_then(|claims| claims.owner)
-            .is_none()
-        {
-            self.grant(
+        let mut claims = self.protocol_claims.lock();
+        if claims.0.is_none() {
+            self.extend_claims(
+                &mut claims,
                 self.server.protocol_authority(),
-                crate::uri::transaction_path(self.id)
-                    .parse()
-                    .expect("transaction path"),
-                umask::USER_EXEC,
+                crate::auth::wire_claim(Claim::new(
+                    crate::uri::transaction_path(self.id)
+                        .parse()
+                        .expect("transaction path"),
+                    umask::USER_EXEC,
+                )),
             )?;
         }
 
@@ -226,17 +253,21 @@ impl TxnHandle {
     }
 
     pub(crate) async fn adopt_claims(&self, raw: &str) -> tc_error::TCResult<Self> {
-        let auth = self.server.verifier().verify(raw.to_owned()).await?;
+        let mut auth = self.server.verifier().verify(raw.to_owned()).await?;
         let signed = auth
-            .signed()
+            .take_signed()
             .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
 
-        let claims = super::validate_signed_token(self.id, signed)?;
-        if self
-            .protocol_snapshot()
-            .and_then(|claims| claims.owner)
-            .is_some_and(|owner| Some(owner) != claims.owner)
-        {
+        let (next, claims) = ClaimContext::verified(self.id, signed)?;
+        let mut current = self.protocol_claims.lock();
+        let previous = current.snapshot();
+        if claims.locked || previous.as_ref().is_some_and(|claims| claims.locked) {
+            return Err(TCError::unauthorized(
+                "bootstrap requires unlocked authority",
+            ));
+        }
+
+        if previous.is_some_and(|previous| previous.owner != claims.owner) {
             return Err(TCError::unauthorized(
                 "bootstrap changed transaction ownership",
             ));
@@ -244,7 +275,7 @@ impl TxnHandle {
 
         let mut txn = self.clone();
         txn.read_only |= claims.read_only;
-        txn.protocol_claims.lock().signed = Some(Arc::clone(signed));
+        *current = next;
         txn.auth_context = Some(auth);
         Ok(txn)
     }
@@ -266,11 +297,7 @@ impl TxnHandle {
         authority: &crate::ProtocolAuthority,
     ) -> tc_error::TCResult<()> {
         let mut claims = self.protocol_claims.lock();
-        let snapshot = claims
-            .signed
-            .as_deref()
-            .map(|token| crate::txn::protocol_snapshot(self.id, token))
-            .transpose()?;
+        let snapshot = claims.snapshot();
         if snapshot.as_ref().is_some_and(|snapshot| snapshot.locked) {
             return Err(TCError::conflict("a locked transaction cannot accept work"));
         }
@@ -295,27 +322,7 @@ impl TxnHandle {
             }
             grants.insert(path.clone(), u32::from(umask::USER_EXEC));
 
-            let now = SystemTime::now();
-            let signed = if let Some(token) = &claims.signed {
-                authority
-                    .extend((**token).clone(), grants, now)
-                    .map_err(|error| TCError::unauthorized(error.to_string()))?
-            } else {
-                authority
-                    .sign(
-                        Token::new(
-                            authority.host().clone(),
-                            now,
-                            self.server.ttl(),
-                            authority.actor_id().to_string(),
-                            grants,
-                        )
-                        .map_err(|error| TCError::unauthorized(error.to_string()))?,
-                    )
-                    .map_err(|error| TCError::unauthorized(error.to_string()))?
-            };
-
-            claims.signed = Some(Arc::new(signed));
+            self.extend_claims(&mut claims, authority, grants)?;
         }
 
         Ok(())
@@ -331,11 +338,7 @@ impl TxnHandle {
             return Ok(None);
         }
 
-        let snapshot = claims
-            .signed
-            .as_deref()
-            .map(|token| crate::txn::protocol_snapshot(self.id, token))
-            .transpose()?;
+        let snapshot = claims.snapshot();
 
         let authority = self.server.protocol_authority();
         let owns = snapshot
@@ -367,11 +370,8 @@ impl TxnHandle {
 
         let coordinator = snapshot
             .coordinator
+            .clone()
             .ok_or_else(|| TCError::conflict("transaction has no resource coordinator"))?;
-
-        snapshot
-            .owner
-            .ok_or_else(|| TCError::conflict("cannot decide an ownerless transaction"))?;
 
         if !owns {
             return Err(TCError::unauthorized(
@@ -380,24 +380,20 @@ impl TxnHandle {
         }
 
         if !snapshot.locked {
-            let signed = authority
-                .extend(
-                    (**claims.signed.as_ref().expect("snapshot has a token")).clone(),
-                    crate::auth::wire_claim(crate::Claim::new(
-                        crate::uri::transaction_path(self.id)
-                            .parse()
-                            .expect("transaction path"),
-                        if outcome.commits() {
-                            umask::USER_WRITE
-                        } else {
-                            umask::USER_READ | umask::USER_WRITE
-                        },
-                    )),
-                    SystemTime::now(),
-                )
-                .map_err(|error| TCError::unauthorized(error.to_string()))?;
-
-            claims.signed = Some(Arc::new(signed));
+            self.extend_claims(
+                &mut claims,
+                authority,
+                crate::auth::wire_claim(Claim::new(
+                    crate::uri::transaction_path(self.id)
+                        .parse()
+                        .expect("transaction path"),
+                    if outcome.commits() {
+                        umask::USER_WRITE
+                    } else {
+                        umask::USER_READ | umask::USER_WRITE
+                    },
+                )),
+            )?;
         }
 
         Ok(Some(coordinator))
@@ -443,9 +439,8 @@ impl TxnHandle {
     // A dependent call owns a branch, not the caller's mutable signing history.
     pub(crate) fn branch(&self) -> Self {
         let mut txn = self.clone();
-        txn.protocol_claims = Arc::new(parking_lot::Mutex::new(ClaimContext {
-            signed: self.protocol_claims.lock().signed.clone(),
-        }));
+        let claims = self.protocol_claims.lock().clone();
+        txn.protocol_claims = Arc::new(parking_lot::Mutex::new(claims));
 
         txn.autocommit = false;
         txn
@@ -490,17 +485,7 @@ impl TxnHandle {
         target: &Link,
         outcome: super::TransactionOutcome,
     ) -> tc_error::TCResult<()> {
-        let result = Box::pin(self.kernel.dispatch(
-            self,
-            target,
-            if outcome.commits() {
-                tc_ir::Method::Put
-            } else {
-                tc_ir::Method::Delete
-            },
-            None,
-        ))
-        .await?;
+        let result = Box::pin(self.kernel.dispatch(self, target, outcome.method(), None)).await?;
 
         assert!(
             result.is_none(),
@@ -533,7 +518,7 @@ impl TxnHandle {
     // bounded time to deliver rollback after the execution deadline expires.
     pub(crate) fn for_cleanup(&self, deadline: crate::Deadline) -> Self {
         let mut txn = self.clone();
-        txn.deadline = deadline;
+        txn.deadline = crate::Deadline::at(deadline.instant().min(self.cutoff));
         txn
     }
 
@@ -566,7 +551,13 @@ impl TxnHandle {
     pub(crate) async fn admit_outbound(
         &self,
     ) -> tc_error::TCResult<crate::resources::CapacityPermit> {
+        self.deadline.check()?;
         self.server.resources().admit_outbound(self.deadline).await
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) fn http_client(&self) -> &crate::http_client::HttpClient {
+        self.server.resources().http_client()
     }
 
     pub(crate) fn deadline(&self) -> crate::Deadline {
@@ -684,9 +675,9 @@ impl TxnHandle {
     pub(crate) fn raw_token(&self) -> Option<String> {
         self.protocol_claims
             .lock()
-            .signed
+            .0
             .as_ref()
-            .map(|token| (**token).clone().into_jwt())
+            .map(|(token, _)| token.jwt().to_owned())
     }
 
     #[cfg(feature = "http-client")]
@@ -749,11 +740,12 @@ impl TxnHandle {
         txn
     }
 
+    #[cfg(test)]
     pub(super) fn with_signed_token(&self, token: SignedToken) -> tc_error::TCResult<Self> {
-        let claims = super::validate_signed_token(self.id, &token)?;
+        let (next, claims) = ClaimContext::verified(self.id, Arc::new(token))?;
         let mut txn = self.clone();
         txn.read_only |= claims.read_only;
-        txn.protocol_claims.lock().signed = Some(Arc::new(token));
+        *txn.protocol_claims.lock() = next;
         Ok(txn)
     }
 
@@ -783,31 +775,39 @@ impl TxnHandle {
         resource: Link,
         mode: Mode,
     ) -> tc_error::TCResult<Self> {
-        let now = SystemTime::now();
-        let claim = Claim::new(resource, mode);
+        let mut txn = self.clone();
+        let read_only = self.extend_claims(
+            &mut self.protocol_claims.lock(),
+            authority,
+            crate::auth::wire_claim(Claim::new(resource, mode)),
+        )?;
 
-        let current = self.protocol_claims.lock().signed.clone();
-        let signed = match current {
-            Some(token) => authority
-                .extend((*token).clone(), crate::auth::wire_claim(claim), now)
-                .map_err(|err| TCError::unauthorized(err.to_string()))?,
-            None => {
-                let token = Token::new(
-                    authority.host().clone(),
-                    now,
-                    self.server.ttl(),
-                    authority.actor_id().to_string(),
-                    crate::auth::wire_claim(claim),
-                )
-                .map_err(|error| TCError::unauthorized(error.to_string()))?;
+        txn.read_only |= read_only;
+        Ok(txn)
+    }
 
-                authority
-                    .sign(token)
-                    .map_err(|err| TCError::unauthorized(err.to_string()))?
-            }
+    fn extend_claims(
+        &self,
+        claims: &mut ClaimContext,
+        authority: &crate::ProtocolAuthority,
+        grants: crate::auth::WireClaims,
+    ) -> TCResult<bool> {
+        let signed = if let Some((token, _)) = &claims.0 {
+            authority
+                .extend((**token).clone(), grants, SystemTime::now())
+                .map_err(|error| TCError::unauthorized(error.to_string()))?
+        } else {
+            authority.sign_until(self.server.bearer_expiry(self.id), grants)?
         };
 
-        self.with_signed_token(signed)
+        let (next, snapshot) = ClaimContext::verified(self.id, Arc::new(signed))?;
+        *claims = next;
+        Ok(snapshot.read_only)
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) fn bearer_expiry(&self) -> SystemTime {
+        self.server.bearer_expiry(self.id)
     }
 }
 
@@ -832,14 +832,6 @@ impl tc_collection::StorageContext for TxnHandle {
     fn subcontext_unique(&self) -> Self {
         TxnHandle::subcontext_unique(self)
     }
-
-    fn materialized_tensor_bytes(&self) -> usize {
-        self.server
-            .resources()
-            .limits()
-            .execution
-            .materialized_tensor_bytes
-    }
 }
 
 impl Transaction for TxnHandle {
@@ -853,10 +845,16 @@ impl tc_state::Gateway for TxnHandle {
         TxnHandle::check_write(self)
     }
 
-    async fn resolve_class(&self, identity: &Link) -> tc_error::TCResult<tc_state::ClassDef> {
-        self.class(identity)
-            .await
-            .map(|class| class.state().definition().clone())
+    async fn resolve_class(
+        &self,
+        identity: &Link,
+    ) -> tc_error::TCResult<(Arc<tc_state::ClassDef>, Self)> {
+        let class = self.class(identity).await?;
+        let class = class.state();
+        Ok((
+            Arc::clone(class.definition()),
+            self.for_application(class.scope()),
+        ))
     }
 
     async fn get(&self, target: Link, key: tc_ir::Scalar) -> tc_error::TCResult<crate::State> {
@@ -902,32 +900,16 @@ impl tc_state::OpExecutor for TxnHandle {
         &self,
         definition: tc_ir::OpDef,
         args: crate::State,
-        subject: Option<crate::State>,
-        declared_by: Option<Link>,
+        subject: Option<Arc<crate::State>>,
     ) -> tc_error::TCResult<crate::State> {
         let entered = self.enter_execution().await?;
-        let entered = match &definition {
+        let txn = match &definition {
             tc_ir::OpDef::Get(_) => entered.read_only(),
             tc_ir::OpDef::Put(_) | tc_ir::OpDef::Delete(_) => {
                 entered.check_write()?;
                 entered
             }
             tc_ir::OpDef::Post(_) => entered,
-        };
-
-        let identity = declared_by.as_ref().or_else(|| match subject.as_ref() {
-            Some(tc_state::State::Object(object)) => match object.as_ref() {
-                tc_state::Object::Instance(instance) => Some(instance.class().identity()),
-                _ => None,
-            },
-            _ => None,
-        });
-
-        let txn = if let Some(identity) = identity {
-            let class = entered.class(identity).await?;
-            entered.for_application(class.state().scope())
-        } else {
-            entered
         };
 
         if let Some(execution) = &txn.execution {
@@ -958,7 +940,7 @@ struct Invocation {
     txn: TxnHandle,
     definition: tc_ir::OpDef,
     args: crate::State,
-    subject: Option<crate::State>,
+    subject: Option<Arc<crate::State>>,
     response: oneshot::Sender<tc_error::TCResult<crate::State>>,
 }
 
@@ -995,7 +977,7 @@ async fn drive_execution(
     mut txn: TxnHandle,
     definition: tc_ir::OpDef,
     args: crate::State,
-    subject: Option<crate::State>,
+    subject: Option<Arc<crate::State>>,
 ) -> tc_error::TCResult<crate::State> {
     let capacity = txn.execution_limits().parallel_graph_ops;
     let (sender, mut requests) = mpsc::channel::<Invocation>(capacity);

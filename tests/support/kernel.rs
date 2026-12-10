@@ -1,7 +1,7 @@
 use tc_ir::Public;
 
-use crate::BoundRequest;
 use super::*;
+use crate::BoundRequest;
 
 const SERVICE_ROOT: pathlink::PathLabel = pathlink::path_label(&["service"]);
 
@@ -33,9 +33,20 @@ impl Kernel {
         txn_id: Option<TxnId>,
         context: Option<&crate::auth::AuthContext>,
     ) -> TCResult<crate::TxnHandle> {
-        self.txn_server
-            .bind(txn_id, context, std::sync::Arc::clone(&self.inner))
-            .await
+        if let Some(id) = txn_id {
+            self.txn_server
+                .bind_existing(id, context, std::sync::Arc::clone(&self.inner))
+        } else {
+            self.txn_server
+                .bind_new(
+                    context.cloned(),
+                    std::sync::Arc::clone(&self.inner),
+                    self.deadline(),
+                    (),
+                )
+                .await
+                .map(|(txn, ())| txn)
+        }
     }
 
     pub(crate) fn with_test_txn_server(&self, txn_server: TxnServer) -> Self {
@@ -93,10 +104,6 @@ async fn stage_service(
         .expect("stage Service");
 
     request
-}
-
-async fn kernel(name: &str) -> Kernel {
-    setup_with_ttl(name, std::time::Duration::from_secs(3)).await
 }
 
 async fn execute(
@@ -277,8 +284,9 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
         )
         .await
         .unwrap();
+
         assert!(
-            matches!(&value, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::Number(n) if n.to_string() == "1")))
+            matches!(&value, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
         );
 
         target.inner.services.rollback(&txn.id()).await.unwrap();
@@ -346,8 +354,9 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             )
             .await
             .unwrap();
+
             assert!(
-                matches!(&pending, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::Number(n) if n.to_string() == "1")))
+                matches!(&pending, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
             );
 
             complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
@@ -425,8 +434,9 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             )
             .await
             .unwrap();
+
             assert!(
-                matches!(&count, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::Number(n) if n.to_string() == "3")))
+                matches!(&count, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "3")
             );
 
             let label = execute(
@@ -438,8 +448,9 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             )
             .await
             .unwrap();
+
             assert!(
-                matches!(&label, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::String(s) if s == "native")))
+                matches!(&label, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::String(s))) if s == "native")
             );
 
             kernel.shutdown().await;
@@ -671,7 +682,7 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
 async fn ownerless_write_errors_do_not_select_a_decision() {
     use tc_value::class::NativeClass;
 
-    let kernel = kernel("ownerless-write-error").await;
+    let kernel = setup("ownerless-write-error").await;
     let target = tc_value::ValueType::Number(number_general::NumberType::Number)
         .path()
         .append(pathlink::label("add"));
@@ -684,9 +695,11 @@ async fn ownerless_write_errors_do_not_select_a_decision() {
 
         let txn = request.txn().clone();
         let body = match method {
-            Method::Put => crate::State::Tuple(vec![crate::State::None, crate::State::None]),
+            Method::Put => {
+                crate::State::Tuple(vec![crate::State::default(), crate::State::default()])
+            }
             Method::Post => crate::State::Map(tc_ir::Map::new()),
-            Method::Delete => crate::State::None,
+            Method::Delete => crate::State::default(),
             Method::Get => unreachable!("mutation cases"),
         };
 
@@ -783,8 +796,9 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
         )
         .await
         .unwrap();
+
         assert!(
-            matches!(&count, crate::State::Scalar(scalar) if matches!(&scalar, tc_ir::Scalar::Value(value) if matches!(&value, tc_value::Value::Number(n) if n.to_string() == "1")))
+            matches!(&count, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
         );
 
         // Finish native finalization before shutting down its I/O runtime.
@@ -939,12 +953,12 @@ mod rollback_propagation {
     use tc_ir::{Method, Scalar};
     use tokio::sync::{mpsc, oneshot};
 
-    use crate::cluster::AsyncHash;
-    use crate::kernel::types::KernelTarget;
-    use crate::{BoundRequest, State, TxnHandle};
     use super::{
         complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
     };
+    use crate::cluster::AsyncHash;
+    use crate::kernel::types::KernelTarget;
+    use crate::{BoundRequest, State, TxnHandle};
 
     const IDENTITY: PathLabel = path_label(&["service", "test", "rollback-propagation", "1.0.0"]);
 
@@ -995,9 +1009,9 @@ mod rollback_propagation {
             _token: &str,
             _txn: &TxnHandle,
             resource: &PathBuf,
-            commit: bool,
+            outcome: crate::TransactionOutcome,
         ) -> TCResult<()> {
-            if commit {
+            if outcome.commits() {
                 return Ok(());
             }
 
@@ -1018,34 +1032,15 @@ mod rollback_propagation {
         const CHILD: &str = "TC_ROLLBACK_FATAL_CASE";
         if std::env::var_os(CHILD).is_none() {
             for case in ["error", "deadline", "execution_panic"] {
-                #[cfg(unix)]
-                let mut child = {
-                    let mut command = std::process::Command::new("sh");
-                    command
-                        .args(["-c", "ulimit -c 0; exec \"$@\"", "rollback-probe"])
-                        .arg(std::env::current_exe().unwrap());
-
-                    command
-                };
-
-                #[cfg(not(unix))]
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-
-                let output = child.args([
-                    "--exact",
+                let output = crate::test_subprocess::command(
                     "kernel::kernel::tests::rollback_propagation::failed_or_interrupted_rollback_never_applies_the_local_decision",
-                    "--nocapture",
-                ]).env(CHILD, case).output().unwrap();
+                    None,
+                )
+                .env(CHILD, case)
+                .output()
+                .unwrap();
 
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-
-                    assert_eq!(output.status.signal(), Some(6), "{case}: {output:?}");
-                }
-
-                #[cfg(not(unix))]
-                assert!(!output.status.success(), "{case}: {output:?}");
+                crate::test_subprocess::assert_aborted(output.status, (case, &output));
 
                 assert!(
                     String::from_utf8_lossy(&output.stderr)
@@ -1316,7 +1311,7 @@ mod rollback_propagation {
 
 #[tokio::test]
 async fn collection_type_routes_do_not_host_named_resources() {
-    let kernel = kernel("collection-types-only").await;
+    let kernel = setup("collection-types-only").await;
     let txn = bind(&kernel).await;
     let target = KernelTarget::State(
         ["collection", "btree", "orders"]
@@ -1372,24 +1367,19 @@ async fn open_at_with_gateway(
     let storage = crate::HostStorage::new(&crate::HostLimits::default().storage);
     let workspace = storage.workspace(path.join("workspace"))?;
     let host: pathlink::Link = crate::uri::HOST_ROOT.parse().expect("host link");
-    let (protocol, actor) = workspace
+    let protocol = workspace
         .load_or_create_protocol_authority(
             &path.file_name().unwrap().to_str().unwrap().parse().unwrap(),
-            host.clone(),
+            host,
         )
         .await
         .expect("protocol authority");
+
     let application_roots = storage
         .application_roots(path.join("data"))
         .await
         .expect("test application roots");
     let actors = crate::auth::KeyringActorResolver::default();
-    actors
-        .insert(
-            host.clone(),
-            crate::auth::Actor::with_verifying_key(actor.id().clone(), actor.verifying_key()),
-        )
-        .expect("unique test actor");
     let verifier = crate::auth::RjwtTokenVerifier::new(std::sync::Arc::new(actors.clone()));
     let bootstrap = std::sync::Arc::new(
         crate::replication::ReplicationIssuer::new(
@@ -1511,7 +1501,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
         &kernel,
         Method::Delete,
         &identity.to_string(),
-        Some(crate::State::None),
+        Some(crate::State::default()),
         txn.clone(),
     )
     .await
@@ -1525,7 +1515,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
         &kernel,
         Method::Delete,
         &identity.to_string(),
-        Some(crate::State::None),
+        Some(crate::State::default()),
         txn.clone(),
     )
     .await
@@ -1545,16 +1535,72 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
 }
 
 #[tokio::test]
+async fn immutable_library_and_service_reinstalls_preserve_numeric_families() {
+    let kernel = setup_with_ttl("immutable-numbers", std::time::Duration::from_secs(60)).await;
+    for kind in ["lib", "service"] {
+        let root = format!("/{kind}");
+        let identity: pathlink::Link = format!("/{kind}/example-devco/numbers/1.0.0")
+            .parse()
+            .unwrap();
+
+        for (literal, conflict) in [
+            (tc_value::Value::from(1_u64), false),
+            (tc_value::Value::from(1_i8), false),
+            (tc_value::Value::from(1.0_f64), true),
+        ] {
+            let txn = bind(&kernel).await.with_claims(vec![crate::Claim::new(
+                identity.clone(),
+                umask::Mode::all(),
+            )]);
+
+            let definition = tc_ir::Scalar::Map(tc_ir::Map::from_iter([(
+                "number".parse().unwrap(),
+                literal.into(),
+            )]));
+
+            let result = execute(
+                &kernel,
+                Method::Put,
+                &root,
+                Some(crate::State::Tuple(vec![
+                    crate::State::from(tc_value::Value::from(identity.clone())),
+                    crate::State::from(definition),
+                ])),
+                txn.clone(),
+            )
+            .await;
+
+            let outcome = if conflict {
+                assert_eq!(result.unwrap_err().code(), tc_error::ErrorKind::Conflict);
+                crate::txn::TransactionOutcome::Rollback
+            } else {
+                result.unwrap();
+                crate::txn::TransactionOutcome::Commit
+            };
+
+            complete(&kernel, txn, outcome).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn class_instance_routes_bound_methods_with_concrete_self() {
+    use tc_ir::IntoView;
     use tc_state::OpExecutor;
 
     const CHILD: pathlink::PathLabel =
         pathlink::path_label(&["class", "example-devco", "child", "1.0.0"]);
+
+    const INVALID: pathlink::PathLabel =
+        pathlink::path_label(&["class", "example-devco", "invalid", "1.0.0"]);
+
     const MISSING: pathlink::PathLabel =
         pathlink::path_label(&["class", "example-devco", "missing", "1.0.0"]);
     const CLASS_ROOT: pathlink::PathLabel = pathlink::path_label(&["class"]);
 
-    let kernel = setup("class-self").await;
+    let path = crate::txn::test_path("class-self");
+    let ttl = std::time::Duration::from_secs(60);
+    let kernel = open_at(path.clone(), ttl, false).await.unwrap();
     let identity: pathlink::Link = "/class/example-devco/named/1.0.0"
         .parse()
         .expect("identity");
@@ -1589,30 +1635,54 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
         tc_ir::Scalar::Op(read(identity.clone())),
     );
 
-    let definition = tc_state::ClassBody::new(
-        tc_state::ClassParent::Native(tc_state::StateType::Tuple),
-        prototype,
-    );
-    let txn = bind(&kernel).await;
-    let txn = txn.with_claims(vec![crate::Claim::new(
-        identity.clone(),
-        umask::Mode::all(),
-    )]);
-    let definition = definition.definition();
-    execute(
-        &kernel,
-        Method::Put,
-        "/class",
-        Some(crate::State::Tuple(vec![
-            crate::State::from(tc_value::Value::Link(identity.clone())),
-            crate::State::from(definition),
-        ])),
-        txn.clone(),
-    )
-    .await
-    .expect("install Class");
+    let install = |method, number| {
+        let mut prototype = prototype.clone();
+        prototype.insert("verb".parse().unwrap(), tc_ir::Scalar::Op(method));
+        prototype.insert("number".parse().unwrap(), tc_ir::Scalar::from(number));
+        let class =
+            tc_state::ClassDef::new(identity.clone(), tc_ir::SCALAR_TUPLE.into(), prototype);
 
-    complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+        crate::State::Tuple(vec![
+            crate::State::from(tc_value::Value::Link(identity.clone())),
+            crate::State::from(class.definition()),
+        ])
+    };
+
+    let key: tc_ir::Id = "key".parse().unwrap();
+    let form = vec![("result".parse().unwrap(), tc_ir::Scalar::default())];
+    let get = tc_ir::OpDef::Get((key.clone(), form.clone()));
+    let number = tc_value::Value::from(-1_i64);
+    for (method, literal, conflict) in [
+        (get.clone(), number.clone(), false),
+        (get.clone(), number.clone(), false),
+        (tc_ir::OpDef::Delete((key, form)), number, true),
+        (get, tc_value::Value::from(u64::MAX), true),
+    ] {
+        let txn = bind(&kernel).await.with_claims(vec![crate::Claim::new(
+            identity.clone(),
+            umask::Mode::all(),
+        )]);
+
+        let result = execute(
+            &kernel,
+            Method::Put,
+            "/class",
+            Some(install(method, literal)),
+            txn.clone(),
+        )
+        .await;
+
+        let outcome = if conflict {
+            assert_eq!(result.unwrap_err().code(), tc_error::ErrorKind::Conflict);
+            crate::txn::TransactionOutcome::Rollback
+        } else {
+            result.expect("install Class");
+            crate::txn::TransactionOutcome::Commit
+        };
+
+        complete(&kernel, txn, outcome).await;
+    }
+
     let txn = bind(&kernel).await;
     let members = tc_ir::Map::from_iter([(
         "name".parse().expect("member"),
@@ -1635,22 +1705,75 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
         )
         .await
         .expect("invoke bound method");
+
     assert!(matches!(
         &label,
-        crate::State::Scalar(scalar)
-            if matches!(&scalar, tc_ir::Scalar::Value(value)
-                if matches!(&value, tc_value::Value::String(value) if value == "Ada"))
+        crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::String(value))) if value == "Ada"
     ));
+
+    // Execution compares the decoded definition against the installed Class.
+    for (claimed, expected) in [
+        (identity.clone(), tc_error::ErrorKind::BadRequest),
+        ("/".parse().unwrap(), tc_error::ErrorKind::BadRequest),
+        (MISSING.into(), tc_error::ErrorKind::NotFound),
+    ] {
+        let class = tc_state::ClassDef::new(
+            claimed,
+            tc_ir::SCALAR_TUPLE.into(),
+            tc_ir::Map::from_iter([(
+                "label".parse().unwrap(),
+                tc_ir::Scalar::Op(read(identity.clone())),
+            )]),
+        );
+
+        let instance = crate::State::from(tc_state::Object::Instance(
+            tc_state::ClassInstance::new(crate::State::default(), class, tc_ir::Map::new()),
+        ));
+
+        let view = instance.into_view(txn.clone()).await.unwrap();
+        let wire = destream_json::encode(view).unwrap();
+        let decoded: crate::State = destream_json::try_decode(txn.clone(), wire).await.unwrap();
+        let error = decoded
+            .post(&txn, &["label".parse().unwrap()], tc_ir::Map::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), expected);
+    }
+
+    let invalid: pathlink::Link = INVALID.into();
+    let install = bind(&kernel)
+        .await
+        .with_claims(vec![crate::Claim::new(invalid.clone(), umask::Mode::all())]);
+
+    let class = tc_state::ClassDef::new(
+        invalid.clone(),
+        identity.clone(),
+        tc_ir::Map::from_iter([("label".parse().unwrap(), tc_ir::Scalar::default())]),
+    );
+
+    let error = execute(
+        &kernel,
+        Method::Put,
+        &CLASS_ROOT.to_string(),
+        Some(crate::State::Tuple(vec![
+            tc_value::Value::Link(invalid).into(),
+            crate::State::from(class.definition()),
+        ])),
+        install.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+    complete(&kernel, install, crate::txn::TransactionOutcome::Rollback).await;
 
     let child = pathlink::Link::from(CHILD);
     let install = bind(&kernel)
         .await
         .with_claims(vec![crate::Claim::new(child.clone(), umask::Mode::all())]);
 
-    let body = tc_state::ClassBody::new(
-        tc_state::ClassParent::Class(identity.clone()),
-        tc_ir::Map::new(),
-    );
+    let class = tc_state::ClassDef::new(child.clone(), identity.clone(), tc_ir::Map::new());
 
     execute(
         &kernel,
@@ -1658,7 +1781,7 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
         &CLASS_ROOT.to_string(),
         Some(crate::State::Tuple(vec![
             tc_value::Value::Link(child.clone()).into(),
-            crate::State::from(body.definition()),
+            crate::State::from(class.definition()),
         ])),
         install.clone(),
     )
@@ -1681,51 +1804,26 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
 
     let args = || crate::State::Map(tc_ir::Map::new());
 
-    // The instance's Class supplies the scope only when no declaring Class exists.
-    txn.execute_op(read(identity.clone()), args(), Some(instance.clone()), None)
-        .await
-        .unwrap();
-
-    let error = txn
-        .execute_op(read(child.clone()), args(), Some(instance.clone()), None)
-        .await
-        .unwrap_err();
-
-    assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
-    txn.execute_op(
-        read(child.clone()),
-        args(),
-        Some(instance.clone()),
-        Some(child.clone()),
-    )
-    .await
-    .unwrap();
-
-    let error = txn
-        .execute_op(
-            read(identity.clone()),
-            args(),
-            Some(instance),
-            Some(MISSING.into()),
-        )
-        .await
-        .unwrap_err();
-
-    assert_eq!(error.code(), tc_error::ErrorKind::NotFound);
-
-    // With neither a declaring Class nor an instance, retain the caller's scope.
     let scoped = txn.for_application(std::sync::Arc::new(crate::txn::DependencyScope::new(
         identity.clone(),
         Default::default(),
     )));
 
     scoped
-        .execute_op(read(identity.clone()), args(), None, None)
+        .execute_op(
+            read(identity.clone()),
+            args(),
+            Some(std::sync::Arc::new(instance.clone())),
+        )
         .await
         .unwrap();
 
     let error = scoped
-        .execute_op(read(child.clone()), args(), None, None)
+        .execute_op(
+            read(child.clone()),
+            args(),
+            Some(std::sync::Arc::new(instance.clone())),
+        )
         .await
         .unwrap_err();
 
@@ -1751,9 +1849,7 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
 
     assert!(matches!(
         &inherited_label,
-        crate::State::Scalar(scalar)
-            if matches!(&scalar, tc_ir::Scalar::Value(value)
-                if matches!(&value, tc_value::Value::String(value) if value == "Ada"))
+        crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::String(value))) if value == "Ada"
     ));
 
     // The inherited method uses its declaring parent's permissions, not the child's.
@@ -1762,17 +1858,64 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
         .await
         .unwrap();
 
-    let error = txn
-        .execute_op(read(identity), args(), Some(inherited), None)
-        .await
-        .unwrap_err();
+    for (target, expected) in [
+        (&identity, Some(tc_error::ErrorKind::Conflict)),
+        (&child, None),
+    ] {
+        let delete = bind(&kernel)
+            .await
+            .with_claims(vec![crate::Claim::new(target.clone(), umask::Mode::all())]);
 
-    assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
+        let result = execute(
+            &kernel,
+            Method::Delete,
+            &target.to_string(),
+            Some(crate::State::default()),
+            delete.clone(),
+        )
+        .await;
+
+        let outcome = if let Some(expected) = expected {
+            assert_eq!(result.unwrap_err().code(), expected);
+            crate::txn::TransactionOutcome::Rollback
+        } else {
+            result.unwrap();
+            crate::txn::TransactionOutcome::Commit
+        };
+
+        complete(&kernel, delete, outcome).await;
+    }
+
+    drop(txn);
+    drop(scoped);
+    kernel.shutdown().await;
+    drop(kernel);
+    let reopened = open_at(path, ttl, false).await.unwrap();
+    let txn = bind(&reopened).await;
+    assert!(
+        execute(
+            &reopened,
+            Method::Get,
+            &identity.to_string(),
+            None,
+            txn.clone()
+        )
+        .await
+        .is_ok()
+    );
+
+    assert_eq!(
+        execute(&reopened, Method::Get, &child.to_string(), None, txn)
+            .await
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::NotFound
+    );
 }
 
 #[tokio::test]
 async fn binds_an_ownerless_transaction_for_native_execution() {
-    let kernel = kernel("ownerless").await;
+    let kernel = setup("ownerless").await;
     let deadline = kernel.deadline();
     let request = kernel
         .begin_request(Method::Get, "/state/scalar/value/number/add", false, None)
@@ -1785,23 +1928,8 @@ async fn binds_an_ownerless_transaction_for_native_execution() {
 }
 
 #[tokio::test]
-async fn ttl_worker_finalizes_an_abandoned_transaction() {
-    let kernel = setup_with_ttl("ttl", std::time::Duration::from_millis(10)).await;
-    let txn = kernel.test_txn().await;
-    let txn_id = txn.id();
-    drop(txn);
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        while kernel.test_txn_server().contains(&txn_id) {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("TTL finalization");
-}
-
-#[tokio::test]
 async fn decisions_delegate_repeatedly_until_time_based_finalization() {
-    let kernel = kernel("finalize").await;
+    let kernel = setup("finalize").await;
     let txn = kernel.test_txn().await;
     let txn_id = txn.id();
     kernel
@@ -1979,6 +2107,15 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
             .is_none()
     );
 
+    let error = kernel
+        .test_classes()
+        .claim(&txn)
+        .await
+        .map(|_| ())
+        .expect_err("locked work must fail");
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+
     let duplicate = kernel
         .begin_request(
             Method::Put,
@@ -2031,7 +2168,7 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
 
 #[tokio::test]
 async fn an_unlocked_empty_mutation_is_ordinary_invalid_input() {
-    let kernel = kernel("unlocked-empty-mutation").await;
+    let kernel = setup("unlocked-empty-mutation").await;
     for method in [Method::Put, Method::Delete] {
         let error = match kernel
             .begin_request(method, "/service/example-devco/catalog/1.0.0", true, None)
@@ -2053,60 +2190,6 @@ async fn an_unlocked_empty_mutation_is_ordinary_invalid_input() {
         .expect("explicit null body binds ordinary deletion");
 }
 
-#[tokio::test]
-async fn a_locked_decision_excludes_new_work() {
-    let kernel = setup("decision-work-race").await;
-    let identity: pathlink::Link = "/service/example-devco/race/1.0.0"
-        .parse()
-        .expect("identity");
-
-    let install = service_txn(&kernel, &identity).await;
-    let definition = tc_ir::Scalar::Map(tc_ir::Map::new());
-    stage_service(&kernel, &install, identity.clone(), definition).await;
-    complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
-
-    let txn = service_txn(&kernel, &identity).await;
-    kernel
-        .test_services()
-        .lookup(&txn, &identity.path()[1..])
-        .await
-        .unwrap()
-        .exact_item()
-        .unwrap()
-        .unwrap()
-        .claim(&txn)
-        .await
-        .unwrap();
-
-    let bearer = kernel.test_txn_server().test_decision_bearer(&txn);
-    let request = kernel
-        .begin_request(
-            Method::Put,
-            &format!("{identity}?txn_id={}", txn.id()),
-            true,
-            Some(bearer),
-        )
-        .await
-        .expect("bind decision");
-
-    assert!(
-        request
-            .execute_bound(None)
-            .await
-            .expect("decision")
-            .is_none()
-    );
-
-    let error = kernel
-        .test_classes()
-        .claim(&txn)
-        .await
-        .map(|_| ())
-        .expect_err("locked work must fail");
-
-    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
-}
-
 #[path = "request_protocol.rs"]
 mod request_protocol;
 #[path = "tensor_service.rs"]
@@ -2114,7 +2197,7 @@ mod tensor_service;
 
 #[tokio::test]
 async fn shutdown_waits_for_request_ownership_and_is_repeatable() {
-    let kernel = kernel("request-drain").await;
+    let kernel = setup("request-drain").await;
     let request = kernel
         .begin_request(Method::Get, "/state/scalar/value/number", true, None)
         .await

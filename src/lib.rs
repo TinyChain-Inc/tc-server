@@ -4,59 +4,53 @@
 #[cfg(test)]
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
+#[cfg(test)]
+#[path = "../tests/support/subprocess.rs"]
+mod test_subprocess;
 
 pub mod auth;
-pub use auth::Claim;
-
 mod class;
 mod cluster;
 pub mod gateway;
 mod host;
+pub mod http;
+#[cfg(any(feature = "http-client", feature = "http-server"))]
+mod http_body;
+#[cfg(feature = "http-client")]
+pub mod http_client;
 mod ir;
 pub mod kernel;
+mod library;
 mod literal;
-
-pub use literal::{Definition, wasm_installation};
-
 mod op_executor;
 #[cfg(feature = "http-client")]
 pub(crate) mod outbound_http;
 pub mod replication;
 pub mod resources;
 mod service;
-pub mod uri;
-
-pub use gateway::LocalRpcGateway;
-pub use kernel::{BodyContract, BoundRequest, HostServices, Kernel, Method};
-pub use tc_ir::{Handler, Route, Transaction};
-
-mod library;
 pub mod storage;
-pub use resources::{
-    Deadline, ExecutionLimits, HostLimits, HostResources, IngressLimits, StorageLimits,
-};
-pub use storage::{ApplicationRoots, HostStorage};
-
 pub mod txn;
-
-pub use txn::{ProtocolAuthority, TxnHandle};
-
-pub mod workspace;
-pub use workspace::Workspace;
-
-pub type State = tc_state::State<TxnHandle>;
-pub use tc_value::Value;
-
+pub mod uri;
 #[cfg(feature = "wasm")]
 mod wasm;
+pub mod workspace;
 
-pub mod http;
-#[cfg(any(feature = "http-client", feature = "http-server"))]
-mod http_body;
-#[cfg(feature = "http-client")]
-pub mod http_client;
+pub use tc_ir::{Handler, Route, Transaction};
+pub use tc_value::Value;
 
+pub use self::auth::Claim;
+pub use self::gateway::LocalRpcGateway;
 #[cfg(feature = "http-server")]
-pub use http::HttpServer;
+pub use self::http::HttpServer;
 #[cfg(feature = "http-client")]
-pub use http_client::HttpGateway;
+pub use self::http_client::HttpGateway;
+pub use self::kernel::{BodyContract, BoundRequest, HostServices, Kernel, Method};
+pub use self::literal::{Definition, wasm_installation};
+pub use self::resources::{
+    Deadline, ExecutionLimits, HostLimits, HostResources, IngressLimits, StorageLimits,
+};
+pub use self::storage::{ApplicationRoots, HostStorage};
+pub use self::txn::{ProtocolAuthority, TransactionOutcome, TxnHandle};
+pub use self::workspace::Workspace;
+
+pub type State = tc_state::State<TxnHandle>;

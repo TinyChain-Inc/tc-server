@@ -8,18 +8,12 @@ async fn fanout_interprets_failures_in_endpoint_order() {
             tokio::task::yield_now().await;
         }
 
-        Err(TCError::bad_gateway(peer))
+        Ok(Err(TCError::bad_gateway(peer)))
     })
     .await
     .expect("fanout");
 
-    assert_eq!(
-        result
-            .complete("fanout failed")
-            .expect_err("failure")
-            .message(),
-        "a"
-    );
+    assert_eq!(result.complete().expect_err("failure").message(), "a");
 }
 
 #[test]
@@ -52,4 +46,33 @@ fn fanout_derives_replica_evictions_only_from_a_strict_majority() {
     };
 
     assert!(tie.strict_majority().is_err());
+
+    let pressure = tc_error::Pressure::new(
+        pathlink::path_label(&["host", "resource", "request"]).to_string(),
+        tc_error::PressureReason::Saturated,
+    );
+
+    let busy = TCError::resource_unavailable("peer busy", pressure);
+    for conflict in [false, true] {
+        let mut outcomes = std::collections::BTreeMap::from([
+            ("a".into(), Ok(())),
+            ("b".into(), Err(busy.clone())),
+        ]);
+
+        if conflict {
+            outcomes.insert("c".into(), Err(TCError::conflict("write conflict")));
+        }
+
+        let error = Fanout { outcomes }
+            .strict_majority()
+            .err()
+            .expect("stop the write");
+
+        if conflict {
+            assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+        } else {
+            assert_eq!(error.code(), busy.code());
+            assert_eq!(error.pressure(), busy.pressure());
+        }
+    }
 }

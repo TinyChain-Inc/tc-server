@@ -7,13 +7,20 @@ use tc_value::Value;
 
 use super::*;
 
+async fn dense_tensor(
+    txn: &crate::TxnHandle,
+    shape: &[u64],
+    values: &[f64],
+) -> Tensor<crate::TxnHandle> {
+    let dtype = tc_value::number_type_path(&number_general::FloatType::F64.into());
+    let encoded = destream_json::encode(((dtype, shape), values)).unwrap();
+    destream_json::try_decode(txn.clone(), encoded)
+        .await
+        .unwrap()
+}
+
 async fn test_kernel(name: &str, limits: crate::HostLimits) -> crate::Kernel {
-    crate::txn::test_kernel_with_limits(
-        name,
-        crate::txn::test_workspace(name),
-        limits,
-    )
-    .await
+    crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await
 }
 
 #[tokio::test]
@@ -36,9 +43,7 @@ async fn nested_graph_resolution_inherits_admission() {
 
     assert!(matches!(
         &state,
-        State::Scalar(scalar)
-            if matches!(&scalar, Scalar::Value(value)
-                if matches!(&value, Value::Number(number) if *number == Number::from(1_u64)))
+        State::Scalar(Scalar::Value(Value::Number(number))) if *number == Number::from(1_u64)
     ));
 }
 
@@ -49,13 +54,13 @@ async fn request_budget_is_shared_by_nested_handle_clones() {
     let kernel = test_kernel("operation-budget", limits).await;
     let txn = kernel.test_txn().await;
     let op = || OpDef::Post(vec![("result".parse().unwrap(), Scalar::from(1_u64))]);
-    txn.execute_op(op(), State::Map(Map::new()), None, None)
+    txn.execute_op(op(), State::Map(Map::new()), None)
         .await
         .expect("first invocation");
 
     let error = txn
         .clone()
-        .execute_op(op(), State::Map(Map::new()), None, None)
+        .execute_op(op(), State::Map(Map::new()), None)
         .await
         .expect_err("shared budget exhausted");
 
@@ -77,7 +82,7 @@ async fn graph_shape_limits_are_checked_before_provider_execution() {
     ]);
 
     let error = txn
-        .execute_op(op, State::Map(Map::new()), None, None)
+        .execute_op(op, State::Map(Map::new()), None)
         .await
         .expect_err("node limit");
 
@@ -108,7 +113,7 @@ async fn nested_depth_and_control_flow_share_the_request_budget() {
     let mut args = Map::new();
     args.insert("condition".parse().unwrap(), State::from(Value::from(true)));
     let error = txn
-        .execute_op(outer, State::from(args), None, None)
+        .execute_op(outer, State::from(args), None)
         .await
         .expect_err("nested depth limit");
 
@@ -139,7 +144,7 @@ async fn nested_depth_and_control_flow_share_the_request_budget() {
     )]);
 
     let error = txn
-        .execute_op(looping, State::Map(Map::new()), None, None)
+        .execute_op(looping, State::Map(Map::new()), None)
         .await
         .expect_err("While consumes the shared operation budget");
 
@@ -200,7 +205,7 @@ async fn one_executor_accepts_each_opdef_argument_shape() {
 async fn one_executor_rejects_malformed_opdef_arguments() {
     let txn = crate::txn::test_txn("malformed-opdef-arguments").await;
     let form = || vec![("result".parse().unwrap(), Scalar::from(1_u64))];
-    let tensor = Tensor::dense_f64(&txn, vec![1], vec![1.0]).await.unwrap();
+    let tensor = dense_tensor(&txn, &[1], &[1.0]).await;
     let nonscalar = || State::from(Collection::Tensor(tensor.clone()));
 
     let cases = [
@@ -252,9 +257,7 @@ async fn post_resolution_ignores_extra_inputs_and_has_no_namespace_fallback() {
 
     assert!(matches!(
         &result,
-        State::Scalar(scalar)
-            if matches!(&scalar, Scalar::Value(value)
-                if matches!(&value, Value::Number(number) if *number == Number::from(1_u64)))
+        State::Scalar(Scalar::Value(Value::Number(number))) if *number == Number::from(1_u64)
     ));
 
     let missing = OpDef::Post(vec![(
@@ -341,18 +344,14 @@ async fn executes_tensor_metadata_and_matmul_refs() {
     params.insert(
         "x".parse().expect("Id"),
         State::from(Collection::Tensor(
-            Tensor::dense_f64(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-                .await
-                .expect("left tensor"),
+            dense_tensor(&txn, &[2, 2], &[1.0, 2.0, 3.0, 4.0]).await,
         )),
     );
 
     params.insert(
         "y".parse().expect("Id"),
         State::from(Collection::Tensor(
-            Tensor::dense_f64(&txn, vec![2, 2], vec![5.0, 6.0, 7.0, 8.0])
-                .await
-                .expect("right tensor"),
+            dense_tensor(&txn, &[2, 2], &[5.0, 6.0, 7.0, 8.0]).await,
         )),
     );
 
@@ -380,6 +379,58 @@ async fn executes_tensor_metadata_and_matmul_refs() {
 }
 
 #[tokio::test]
+async fn captured_operation_must_fit_before_a_dependent_can_read_it() {
+    const REFLECT_CLASS: pathlink::PathLabel =
+        pathlink::path_label(&["state", "scalar", "reflect", "class"]);
+
+    let kernel = test_kernel("captured-operation-depth", crate::HostLimits::default()).await;
+    let txn = kernel.test_txn().await;
+    let reference = |name: &str| Scalar::from(TCRef::Id(name.parse().unwrap()));
+    let op = OpDef::Post(vec![
+        (
+            "callback".parse().unwrap(),
+            OpDef::Post(vec![("captured".parse().unwrap(), reference("$input"))]).into(),
+        ),
+        (
+            "result".parse().unwrap(),
+            TCRef::Op(OpRef::Post((
+                Subject::Link(REFLECT_CLASS.into()),
+                Map::from_iter([("scalar".parse().unwrap(), reference("$callback"))]),
+            )))
+            .into(),
+        ),
+    ]);
+
+    let mut input = State::default();
+    for _ in 0..tc_ir::MAX_SCALAR_DEPTH - 1 {
+        input = State::Tuple(vec![input]);
+    }
+
+    let args = |input| State::Map(Map::from_iter([("input".parse().unwrap(), input)]));
+    let error = execute(&txn, op.clone(), args(input.clone()), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
+    let State::Tuple(mut tuple) = input else {
+        unreachable!("nested input")
+    };
+
+    let result = execute(&txn, op, args(tuple.pop().unwrap()), None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        State::Scalar(Scalar::Value(Value::Link(_)))
+    ));
+
+    drop(txn);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn graph_waves_retain_repeated_inputs_and_move_provider_results() {
     let kernel = test_kernel("borrowed-graph-waves", crate::HostLimits::default()).await;
     let txn = kernel.test_txn().await;
@@ -399,7 +450,7 @@ async fn graph_waves_retain_repeated_inputs_and_move_provider_results() {
 
     let input = State::from(Value::from("retained input"));
     let args = State::Map(Map::from_iter([("input".parse().unwrap(), input.clone())]));
-    let result = execute(&txn, op, args, Some(State::from(9_u64)))
+    let result = execute(&txn, op, args, Some(State::from(9_u64).into()))
         .await
         .unwrap();
 
@@ -422,4 +473,112 @@ async fn graph_waves_retain_repeated_inputs_and_move_provider_results() {
 
     drop(txn);
     kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn ordinary_map_operations_are_data_and_fold_callbacks_bind_self() {
+    use tc_ir::Public;
+
+    let kernel = test_kernel("map-callback", Default::default()).await;
+    let txn = kernel.test_txn().await.read_only();
+    let callback = OpDef::Post(vec![(
+        "result".parse().unwrap(),
+        Scalar::from(TCRef::Op(tc_ir::OpRef::Post((
+            tc_ir::Subject::Ref("$self".parse().unwrap(), "len".parse().unwrap()),
+            Map::new(),
+        )))),
+    )]);
+
+    let callback_path = ["callback".parse().unwrap()];
+    let data = State::Map(
+        [(
+            "callback".parse().unwrap(),
+            State::Scalar(Scalar::Op(callback.clone())),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    assert!(
+        matches!(data.get(&txn, &callback_path, Scalar::default()).await.unwrap(), State::Scalar(Scalar::Op(op)) if op == callback)
+    );
+
+    let error = data
+        .post(&txn, &callback_path, Map::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::MethodNotAllowed);
+
+    let items = State::Tuple(vec![State::from(4_u64), State::from(8_u64)]);
+    let params = [
+        (
+            "item_name".parse().unwrap(),
+            State::from(Value::from("item")),
+        ),
+        ("op".parse().unwrap(), State::Scalar(Scalar::Op(callback))),
+        ("value".parse().unwrap(), State::from(0_u64)),
+    ]
+    .into_iter()
+    .collect();
+
+    let result = items
+        .post(&txn, &["fold".parse().unwrap()], params)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(result, State::Scalar(Scalar::Value(Value::Number(number))) if number == Number::from(2_u64))
+    );
+
+    let write = OpDef::Post(vec![(
+        "result".parse().unwrap(),
+        Scalar::from(TCRef::Op(OpRef::Put((
+            Subject::Ref("$self".parse().unwrap(), "value".parse().unwrap()),
+            Scalar::default(),
+            Scalar::from(1_u64),
+        )))),
+    )]);
+
+    let params = [
+        (
+            "item_name".parse().unwrap(),
+            State::from(Value::from("item")),
+        ),
+        ("op".parse().unwrap(), State::Scalar(Scalar::Op(write))),
+        ("value".parse().unwrap(), State::from(0_u64)),
+    ]
+    .into_iter()
+    .collect();
+
+    let error = items
+        .post(&txn, &["fold".parse().unwrap()], params)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
+}
+
+#[tokio::test]
+async fn native_composition_enforces_the_wire_depth() {
+    let kernel = test_kernel("composition-depth", Default::default()).await;
+    let txn = kernel.test_txn().await;
+    let mut input = State::from(1_u64);
+    for _ in 0..tc_ir::MAX_SCALAR_DEPTH - 1 {
+        input = State::Tuple(vec![input]);
+    }
+
+    let op = OpDef::Post(vec![(
+        "result".parse().unwrap(),
+        Scalar::Tuple(vec![Scalar::from(TCRef::Id("$input".parse().unwrap()))]),
+    )]);
+
+    let args = |input| State::Map([("input".parse().unwrap(), input)].into_iter().collect());
+    let state = txn
+        .execute_op(op.clone(), args(input.clone()), None)
+        .await
+        .unwrap();
+
+    let error = txn.execute_op(op, args(state), None).await.unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 }

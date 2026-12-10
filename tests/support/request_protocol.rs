@@ -10,13 +10,13 @@ use tc_ir::{IdRef, Map, OpDef, OpRef, Scalar, Subject, TCRef};
 use tc_value::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use super::{
+    bind, complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
+};
 use crate::cluster::{AsyncHash, Cluster};
 use crate::kernel::types::KernelTarget;
 use crate::txn::TransactionOutcome;
 use crate::{BoundRequest, Kernel, Method, State, TxnHandle};
-use super::{
-    bind, complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
-};
 
 const A: PathLabel = path_label(&["service", "test", "a", "1.0.0"]);
 
@@ -80,7 +80,7 @@ impl crate::replication::ClusterGateway for Gateway {
         _token: &str,
         _txn: &TxnHandle,
         resource: &PathBuf,
-        _commit: bool,
+        _outcome: TransactionOutcome,
     ) -> TCResult<()> {
         self.decisions.lock().unwrap().push(resource.clone());
         let mut fail = self.fail.lock().unwrap();
@@ -487,8 +487,7 @@ fn forged_dependency_ancestry_cannot_skip_its_owning_resource() {
 
         let context = context.with_signed(signed);
         let forged = kernel
-            .txn_server
-            .bind(Some(txn.id()), Some(&context), kernel.inner.clone())
+            .test_bind(Some(txn.id()), Some(&context))
             .await
             .unwrap();
 

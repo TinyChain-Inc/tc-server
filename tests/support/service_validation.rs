@@ -1,10 +1,22 @@
+use pathlink::{PathLabel, label, path_label};
+use safecast::CastFrom;
+use tc_collection::{BTreeType, TableType, TensorType};
 use tc_ir::{Scalar, TCRef};
+use tc_value::class::NativeClass;
 
 use super::*;
 
 #[test]
-fn table_layout_validation_is_delegated_before_service_allocation() {
-    use safecast::CastFrom;
+fn declarations_and_replicated_methods_fail_before_storage_allocation() {
+    const IDENTITY: PathLabel = path_label(&["service", "test", "native", "1.0.0"]);
+
+    const OTHER: PathLabel = path_label(&["service", "test", "other", "1.0.0"]);
+
+    const UNSUPPORTED_CHAIN: PathLabel = path_label(&["state", "chain", "block"]);
+
+    let identity = IDENTITY.into();
+    let definition = |value| Scalar::Map([("data".parse().unwrap(), value)].into_iter().collect());
+    let get = |link, key| Scalar::from(TCRef::Op(OpRef::Get((Subject::Link(link), key))));
 
     let column = || {
         Value::Tuple(vec![
@@ -21,49 +33,31 @@ fn table_layout_validation_is_delegated_before_service_allocation() {
         Value::None,
     ]);
 
-    let collection = Scalar::from(TCRef::Op(OpRef::Get((
-        Subject::Link("/state/collection/table".parse().unwrap()),
-        schema.into(),
-    ))));
+    let table = get(
+        tc_chain::SYNC_CHAIN.into(),
+        get(TableType.path().into(), schema.into()),
+    );
 
-    let chain = Scalar::from(TCRef::Op(OpRef::Get((
-        Subject::Link("/state/chain/sync".parse().unwrap()),
-        collection,
-    ))));
-
-    let definition = Scalar::Map([("data".parse().unwrap(), chain)].into_iter().collect());
-    let error = validate(&"/service/test/native/1.0.0".parse().unwrap(), &definition)
+    let error = validate(&identity, &definition(table))
         .err()
         .expect("duplicate Table columns must reject during preparation");
 
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
-}
-
-#[test]
-fn declarations_and_replicated_methods_fail_before_storage_allocation() {
-    let identity = "/service/test/native/1.0.0".parse().unwrap();
-    let definition = |value| Scalar::Map([("data".parse().unwrap(), value)].into_iter().collect());
-    let get = |path: &str, key| {
-        Scalar::from(TCRef::Op(OpRef::Get((
-            Subject::Link(path.parse().unwrap()),
-            key,
-        ))))
-    };
 
     for value in [
-        get("/state/chain/block", Scalar::default()),
+        get(UNSUPPORTED_CHAIN.into(), Scalar::default()),
         get(
-            "/state/chain/sync",
-            get("/state/collection/tensor", Scalar::default()),
+            tc_chain::SYNC_CHAIN.into(),
+            get(TensorType.path().into(), Scalar::default()),
         ),
         get(
-            "/state/chain/sync",
+            tc_chain::SYNC_CHAIN.into(),
             get(
-                "/state/collection/btree",
+                BTreeType.path().into(),
                 Value::from("invalid schema").into(),
             ),
         ),
-        Scalar::Tuple(vec![get("/service/test/other/1.0.0", Scalar::default())]),
+        Scalar::Tuple(vec![get(OTHER.into(), Scalar::default())]),
     ] {
         assert!(validate(&identity, &definition(value)).is_err());
     }
@@ -74,7 +68,7 @@ fn declarations_and_replicated_methods_fail_before_storage_allocation() {
         vec![(
             "write".parse().unwrap(),
             Scalar::from(TCRef::Op(OpRef::Put((
-                Subject::Link("/service/test/other/1.0.0/data".parse().unwrap()),
+                Subject::Link(Link::from(OTHER).append(label("data"))),
                 Scalar::default(),
                 Scalar::default(),
             )))),

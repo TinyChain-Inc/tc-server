@@ -7,16 +7,16 @@ mod membership;
 
 use std::future::Future;
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use tc_error::{TCError, TCResult};
 
-const FANOUT_CONCURRENCY: usize = 8;
-
 #[cfg(feature = "http-client")]
-pub(crate) use client::{bootstrap_seed, read_seed_snapshot, read_seed_state};
-pub use gateway::{ClusterGateway, LocalClusterGateway};
-pub use issuer::{ReplicationIssuer, parse_psk_keys};
-pub use membership::Replica;
+pub(crate) use self::client::{bootstrap_seed, read_seed_snapshot, read_seed_state};
+pub use self::gateway::{ClusterGateway, LocalClusterGateway};
+pub use self::issuer::{ReplicationIssuer, parse_psk_keys};
+pub use self::membership::Replica;
+
+pub(crate) const FANOUT_CONCURRENCY: usize = 8;
 
 pub fn normalize_peer(peer: &str) -> TCResult<String> {
     let value = if peer.contains("://") {
@@ -24,11 +24,14 @@ pub fn normalize_peer(peer: &str) -> TCResult<String> {
     } else {
         format!("http://{peer}")
     };
+
     let url = url::Url::parse(&value)
         .map_err(|error| TCError::bad_request(format!("invalid peer url: {error}")))?;
+
     let host = url
         .host_str()
         .ok_or_else(|| TCError::bad_request("peer URL missing host"))?;
+
     Ok(url.port().map_or_else(
         || format!("{}://{host}", url.scheme()),
         |port| format!("{}://{host}:{port}", url.scheme()),
@@ -55,45 +58,31 @@ pub fn normalize_replicated_prefix(prefix: &str) -> TCResult<String> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) async fn forward_put_to_peers(
+pub(crate) async fn forward_write(
     peers: &std::collections::BTreeSet<String>,
     txn: &crate::txn::TxnHandle,
     target: &pathlink::Link,
     key: tc_ir::Scalar,
-    value: crate::State,
+    value: Option<crate::State>,
     gateway: &dyn ClusterGateway,
 ) -> TCResult<Fanout> {
     let token = txn
         .raw_token()
-        .ok_or_else(|| tc_error::TCError::unauthorized("missing bearer token"))?
-        .to_string();
+        .ok_or_else(|| tc_error::TCError::unauthorized("missing bearer token"))?;
 
     fanout_attempt(peers, |peer| {
-        let token = token.clone();
-        let target = target.clone();
-        let key = key.clone();
-        let value = value.clone();
-        async move { gateway.put(&peer, &token, txn, &target, key, value).await }
-    })
-    .await
-}
-
-pub(crate) async fn forward_delete_to_peers(
-    peers: &std::collections::BTreeSet<String>,
-    txn: &crate::txn::TxnHandle,
-    target: &pathlink::Link,
-    key: tc_ir::Scalar,
-    gateway: &dyn ClusterGateway,
-) -> TCResult<Fanout> {
-    let token = txn
-        .raw_token()
-        .ok_or_else(|| tc_error::TCError::unauthorized("missing bearer token"))?
-        .to_string();
-    fanout_attempt(peers, |peer| {
-        let token = token.clone();
-        let target = target.clone();
-        let key = key.clone();
-        async move { gateway.delete(&peer, &token, txn, &target, key).await }
+        let (token, key, value) = (&token, &key, &value);
+        async move {
+            let _permit = txn.admit_outbound().await?;
+            Ok(match value {
+                Some(value) => {
+                    gateway
+                        .put(&peer, token, txn, target, key.clone(), value.clone())
+                        .await
+                }
+                None => gateway.delete(&peer, token, txn, target, key.clone()).await,
+            })
+        }
     })
     .await
 }
@@ -102,24 +91,26 @@ pub(crate) async fn forward_resource_decision(
     peers: &std::collections::BTreeSet<String>,
     txn: &crate::txn::TxnHandle,
     resource: &pathlink::PathBuf,
-    commit: bool,
+    outcome: crate::TransactionOutcome,
     gateway: &dyn ClusterGateway,
 ) -> TCResult<()> {
     let token = txn
         .raw_token()
-        .ok_or_else(|| tc_error::TCError::unauthorized("missing bearer token"))?
-        .to_string();
-    let result = fanout_attempt(peers, |peer| {
-        let token = token.clone();
-        let resource = resource.clone();
-        async move {
-            gateway
-                .decide_resource(&peer, &token, txn, &resource, commit)
-                .await
-        }
-    })
-    .await?;
-    result.complete("failed to deliver transaction decision")
+        .ok_or_else(|| tc_error::TCError::unauthorized("missing bearer token"))?;
+
+    stream::iter(peers.iter().cloned())
+        .map(|peer| {
+            let token = &token;
+            async move {
+                let _permit = txn.admit_outbound().await?;
+                gateway
+                    .decide_resource(&peer, token, txn, resource, outcome)
+                    .await
+            }
+        })
+        .buffer_unordered(FANOUT_CONCURRENCY)
+        .try_for_each(|()| std::future::ready(Ok(())))
+        .await
 }
 
 pub(crate) struct Fanout {
@@ -127,31 +118,19 @@ pub(crate) struct Fanout {
 }
 
 impl Fanout {
-    pub(crate) fn complete(self, message: &'static str) -> TCResult<()> {
-        let (_, failed, error) = self.partition();
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(error.unwrap_or_else(|| TCError::bad_gateway(message)))
-        }
+    pub(crate) fn complete(self) -> TCResult<()> {
+        self.partition().2.map_or(Ok(()), Err)
     }
 
     pub(crate) fn strict_majority(self) -> TCResult<ReplicaEvictions> {
         let replica_count = self.outcomes.len() + 1;
         let (delivered, failed, error) = self.partition();
-        if error
-            .as_ref()
-            .is_some_and(|error| error.code() == tc_error::ErrorKind::Conflict)
-        {
-            return Err(error.expect("checked conflict"));
+        match error {
+            Some(error) if failure_priority(&error) < 2 || delivered.len() < replica_count / 2 => {
+                Err(error)
+            }
+            _ => Ok(ReplicaEvictions { delivered, failed }),
         }
-        if delivered.len() < replica_count / 2 {
-            return Err(error.unwrap_or_else(|| {
-                TCError::bad_gateway("replica write lost its strict majority")
-            }));
-        }
-
-        Ok(ReplicaEvictions { delivered, failed })
     }
 
     fn partition(
@@ -164,7 +143,6 @@ impl Fanout {
         let mut delivered = std::collections::BTreeSet::new();
         let mut failed = std::collections::BTreeSet::new();
         let mut first_error = None;
-        let mut first_conflict = None;
         for (peer, result) in self.outcomes {
             match result {
                 Ok(()) => {
@@ -172,16 +150,27 @@ impl Fanout {
                 }
                 Err(error) => {
                     failed.insert(peer);
-                    if error.code() == tc_error::ErrorKind::Conflict && first_conflict.is_none() {
-                        first_conflict = Some(error);
-                    } else if first_error.is_none() {
+                    if first_error
+                        .as_ref()
+                        .is_none_or(|first| failure_priority(&error) < failure_priority(first))
+                    {
                         first_error = Some(error);
                     }
                 }
             }
         }
 
-        (delivered, failed, first_conflict.or(first_error))
+        (delivered, failed, first_error)
+    }
+}
+
+fn failure_priority(error: &TCError) -> u8 {
+    use tc_error::ErrorKind::*;
+
+    match error.code() {
+        Conflict => 0,
+        Timeout | Unavailable | TooManyRequests => 1,
+        _ => 2,
     }
 }
 
@@ -210,18 +199,17 @@ async fn fanout_attempt<F, Fut>(
 ) -> TCResult<Fanout>
 where
     F: Fn(String) -> Fut,
-    Fut: Future<Output = TCResult<()>>,
+    Fut: Future<Output = TCResult<TCResult<()>>>,
 {
     let results = stream::iter(peers.iter().cloned().map(|peer| {
         let fut = apply(peer.clone());
-        async move { (peer, fut.await) }
+        async move { fut.await.map(|result| (peer, result)) }
     }))
     .buffer_unordered(FANOUT_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-    Ok(Fanout {
-        outcomes: results.into_iter().collect(),
-    })
+    .try_collect()
+    .await?;
+
+    Ok(Fanout { outcomes: results })
 }
 
 #[cfg(test)]

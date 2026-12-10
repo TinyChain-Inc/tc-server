@@ -4,8 +4,8 @@ use base64::Engine as _;
 use tc_ir::{Scalar, Transact, TxnId};
 use txn_lock::map::Entry;
 
-use crate::replication::Replica;
 use super::{Cluster, Resolved};
+use crate::replication::Replica;
 
 #[tokio::test]
 async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
@@ -16,7 +16,13 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
 
     let segments = crate::uri::validate_identity(&identity, "service").expect("identity");
     let path = identity.path()[1..].to_vec();
-    let definition = Scalar::Map(tc_ir::Map::new());
+    let attrs: tc_ir::Map<Scalar> = [("label", "test"), ("version", "one")]
+        .into_iter()
+        .map(|(name, value)| (name.parse().unwrap(), tc_value::Value::from(value).into()))
+        .collect();
+
+    let expected_hash = async_hash::Hash::<async_hash::Sha256>::hash(&attrs);
+    let definition = Scalar::Map(attrs);
     let create_txn = kernel.test_txn().await;
     let create_txn_id = create_txn.id();
     kernel
@@ -34,7 +40,9 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         .expect("commit nested tree");
 
     let txn = kernel.test_txn().await;
-    let Resolved::Item { ancestors, .. } = kernel
+    let Resolved::Item {
+        cluster, ancestors, ..
+    } = kernel
         .test_services()
         .lookup(&txn, &path)
         .await
@@ -42,6 +50,12 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
     else {
         panic!("expected nested Service item");
     };
+
+    let hash = crate::cluster::AsyncHash::hash(cluster.state(), &txn)
+        .await
+        .unwrap();
+
+    assert_eq!(hash, <[u8; 32]>::from(expected_hash));
 
     let parent = &ancestors.last().expect("parent directory").0;
     let replica = Replica {
@@ -151,31 +165,43 @@ async fn service_fixture(label: &str) -> (crate::Kernel, pathlink::Link) {
 async fn immutable_install_skips_preparation_and_failed_creation_is_not_published() {
     let (kernel, identity) = service_fixture("immutable-install-preparation").await;
     let root = kernel.test_services();
-    let segments = crate::uri::validate_identity(&identity, "service").unwrap();
     let preparations = AtomicUsize::new(0);
+    let txn = kernel.test_txn().await;
+    let service = root
+        .clone()
+        .lookup(&txn, &identity.path()[1..])
+        .await
+        .unwrap()
+        .exact_item()
+        .unwrap()
+        .unwrap();
+
+    let hash = crate::cluster::AsyncHash::hash(service.state(), &txn)
+        .await
+        .unwrap();
+
+    assert_eq!(hash, [0; 32]);
+
     for conflict in [false, true] {
-        let txn = kernel.test_txn().await;
+        let txn = kernel
+            .test_txn()
+            .await
+            .with_claims(vec![crate::Claim::new(identity.clone(), umask::USER_WRITE)]);
+
         let result = root
             .clone()
             .create_item_if_absent(
                 &txn,
-                &identity.path()[1..],
-                &segments,
-                conflict,
-                |_, conflict| {
-                    if *conflict {
-                        Err(tc_error::TCError::conflict("fixture conflict"))
-                    } else {
-                        Ok(())
-                    }
-                },
-                |_| {
+                &identity,
+                || Ok(conflict),
+                |_, conflict| !conflict,
+                |_| async {
                     preparations.fetch_add(1, Ordering::Relaxed);
-                    ((Scalar::default(), crate::State::None), |_| {
+                    Ok(((Scalar::default(), crate::State::default()), |_| {
                         std::future::ready(Err::<crate::service::Service, _>(
                             tc_error::TCError::internal("unexpected creation"),
                         ))
-                    })
+                    }))
                 },
             )
             .await;
@@ -186,11 +212,21 @@ async fn immutable_install_skips_preparation_and_failed_creation_is_not_publishe
             result.unwrap();
         }
 
+        let (_, call) = service.enter(&txn).await.expect("no structural edit");
+        drop(call);
         assert_eq!(preparations.load(Ordering::Relaxed), 0);
         root.rollback(&txn.id()).await.unwrap();
     }
 
-    let txn = kernel.test_txn().await;
+    let failed = pathlink::Link::from(pathlink::path_label(&[
+        "service", "other", "failed", "1.0.0",
+    ]));
+
+    let txn = kernel
+        .test_txn()
+        .await
+        .with_claims(vec![crate::Claim::new(failed.clone(), umask::USER_WRITE)]);
+
     let key = root.protocol.verifying_key();
     let replica = Replica {
         endpoint: "http://replica.invalid".into(),
@@ -203,25 +239,19 @@ async fn immutable_install_skips_preparation_and_failed_creation_is_not_publishe
     insert_replica(&root, txn.id(), replica).await;
     root.claim(&txn).await.unwrap();
     assert_eq!(root.replication_peers(&txn).await.unwrap().len(), 1);
-    let failed = pathlink::Link::from(pathlink::path_label(&[
-        "service", "other", "failed", "1.0.0",
-    ]));
-
-    let segments = crate::uri::validate_identity(&failed, "service").unwrap();
     let error = root
         .clone()
         .create_item_if_absent(
             &txn,
-            &failed.path()[1..],
-            &segments,
-            (),
-            |_, _| Ok(()),
-            |_| {
-                ((Scalar::default(), crate::State::None), |_| {
+            &failed,
+            || Ok(()),
+            |_, _| true,
+            |_| async {
+                Ok(((Scalar::default(), crate::State::default()), |_| {
                     std::future::ready(Err::<crate::service::Service, _>(
                         tc_error::TCError::bad_request("fixture creation failure"),
                     ))
-                })
+                }))
             },
         )
         .await
@@ -377,7 +407,39 @@ async fn namespace_structure_rejects_enlisted_descendants() {
         .expect("item")
         .expect("Service exists");
 
-    let (_, call) = cluster.enter(&txn).await.expect("enlist Service");
+    let rejected = root
+        .clone()
+        .dispatch(
+            &txn,
+            &identity,
+            tc_ir::Method::Delete,
+            Some(crate::State::default()),
+            crate::service::Root(&root),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(rejected.code(), tc_error::ErrorKind::Unauthorized);
+    let replicas = super::super::replicas::replicas_link(root.path());
+    let txn = txn.with_claims(vec![crate::Claim::new(replicas.clone(), umask::USER_WRITE)]);
+    root.clone()
+        .dispatch(
+            &txn,
+            &replicas,
+            tc_ir::Method::Delete,
+            Some(crate::State::from(tc_value::Value::from(
+                "http://absent.invalid".to_owned(),
+            ))),
+            crate::service::Root(&root),
+        )
+        .await
+        .expect("deleting an absent replica is a no-op");
+
+    let (_, call) = cluster
+        .enter(&txn)
+        .await
+        .expect("rejected and absent deletions leave admission open");
+
     let error = root
         .check_structure(txn.id(), &identity.path()[1..])
         .await
@@ -500,7 +562,7 @@ async fn whole_deletion_retains_the_namespace_decision_owner() {
             &txn,
             &identity,
             tc_ir::Method::Delete,
-            Some(crate::State::None),
+            Some(crate::State::default()),
             crate::service::Root(&root),
         )
         .await
@@ -561,8 +623,6 @@ async fn whole_deletion_retains_the_namespace_decision_owner() {
 
 #[tokio::test]
 async fn claiming_a_cluster_does_not_authorize_membership_mutation() {
-    use tc_ir::Route;
-
     let kernel = crate::txn::test_kernel("membership-authorization").await;
     let root = kernel.test_services();
     let original = kernel.test_txn().await;
@@ -572,19 +632,19 @@ async fn claiming_a_cluster_does_not_authorize_membership_mutation() {
         .expect("replicas segment")];
 
     let put = root
-        .route(&path)
+        .replica_handler(&path, None)
         .expect("replica route")
         .put()
         .expect("replica PUT");
 
-    let error = put(&txn, Scalar::default(), crate::State::None)
+    let error = put(&txn, Scalar::default(), crate::State::default())
         .await
         .expect_err("new leadership cannot grant user write permission");
 
     assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
 
     let delete = root
-        .route(&path)
+        .replica_handler(&path, None)
         .expect("replica route")
         .delete()
         .expect("replica DELETE");
@@ -671,6 +731,40 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
     };
 
     let id = kernel.test_txn().await.id();
+    let rejected_id = kernel.test_txn().await.id();
+    let (unlocked, locked) = sign(&leader, rejected_id, identity.path().clone());
+    let rejected = kernel
+        .test_bind(
+            Some(rejected_id),
+            Some(&AuthContext::new(leader.id().clone()).with_signed(locked)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cluster
+            .decide_request(&rejected, &[], tc_ir::Method::Delete, false)
+            .await
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::Conflict
+    );
+
+    let ordinary = kernel
+        .test_bind(
+            Some(rejected_id),
+            Some(&AuthContext::new(leader.id().clone()).with_signed(unlocked)),
+        )
+        .await
+        .unwrap();
+
+    drop(
+        cluster
+            .enter(&ordinary)
+            .await
+            .expect("rejected decision leaves admission open"),
+    );
+
     let (unlocked, locked) = sign(&leader, id, identity.path().clone());
     let decision = kernel
         .test_bind(

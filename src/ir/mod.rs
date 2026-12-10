@@ -50,7 +50,7 @@ pub(crate) fn member<'a>(members: &'a Map<Scalar>, path: &[PathSegment]) -> Opti
 }
 
 pub(crate) fn route_member<'a>(
-    identity: &Link,
+    identity: &'a Link,
     members: &'a Map<Scalar>,
     path: &[PathSegment],
 ) -> Option<Box<dyn Handler<'a, State> + 'a>> {

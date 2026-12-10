@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tc_error::{Pressure, PressureReason, TCError, TCResult};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::Instant;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 const MIB: usize = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -37,7 +39,6 @@ pub struct ExecutionLimits {
     pub max_graph_edges: usize,
     pub max_execution_depth: usize,
     pub max_op_invocations: usize,
-    pub materialized_tensor_bytes: usize,
     pub wasm_fuel_per_call: u64,
     pub wasm_memory_bytes: usize,
     pub wasm_result_bytes: usize,
@@ -59,6 +60,7 @@ impl Default for HostLimits {
         let cpus = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
+
         Self {
             transaction_ttl: Duration::from_secs(3),
             ingress: IngressLimits {
@@ -76,7 +78,6 @@ impl Default for HostLimits {
                 max_graph_edges: 16_384,
                 max_execution_depth: 64,
                 max_op_invocations: 10_000,
-                materialized_tensor_bytes: 256 * MIB,
                 wasm_fuel_per_call: 10_000_000,
                 wasm_memory_bytes: 64 * MIB,
                 wasm_result_bytes: MIB,
@@ -187,6 +188,8 @@ impl ApplicationAdmission {
 }
 
 struct HostResourcesInner {
+    #[cfg(feature = "http-client")]
+    http: crate::http_client::HttpClient,
     limits: HostLimits,
     requests: Arc<Capacity>,
     connections: Arc<Capacity>,
@@ -235,8 +238,11 @@ impl HostResources {
         let outbound = Capacity::new("/host/resource/rpc", limits.execution.outbound_requests);
         let application_in_flight =
             Arc::new(Semaphore::new(limits.ingress.application_in_flight_bytes));
+
         Ok(Self {
             inner: Arc::new(HostResourcesInner {
+                #[cfg(feature = "http-client")]
+                http: crate::http_client::client(),
                 limits,
                 requests,
                 connections,
@@ -260,8 +266,8 @@ impl HostResources {
     }
 
     #[cfg(feature = "http-server")]
-    pub(crate) async fn admit_connection(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
-        self.inner.connections.clone().acquire(deadline).await
+    pub(crate) async fn admit_connection(&self) -> TCResult<CapacityPermit> {
+        self.inner.connections.clone().acquire(None).await
     }
 
     pub(crate) async fn admit_graph_op(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
@@ -270,6 +276,11 @@ impl HostResources {
 
     pub(crate) async fn admit_outbound(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
         self.inner.outbound.clone().acquire(deadline).await
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) fn http_client(&self) -> &crate::http_client::HttpClient {
+        &self.inner.http
     }
 
     pub(crate) async fn admit_application_bytes(
@@ -407,24 +418,31 @@ impl Capacity {
         })
     }
 
-    async fn acquire(self: Arc<Self>, deadline: Deadline) -> TCResult<CapacityPermit> {
+    async fn acquire(
+        self: Arc<Self>,
+        deadline: impl Into<Option<Deadline>>,
+    ) -> TCResult<CapacityPermit> {
         let permit = match Arc::clone(&self.semaphore).try_acquire_owned() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.wait_count.fetch_add(1, Ordering::Relaxed);
                 let started = Instant::now();
-                let result = deadline
-                    .wait(Arc::clone(&self.semaphore).acquire_owned())
-                    .await;
+                let acquire = Arc::clone(&self.semaphore).acquire_owned();
+                let result = match deadline.into() {
+                    Some(deadline) => deadline.wait(acquire).await.ok(),
+                    None => Some(acquire.await),
+                };
+
                 let nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 self.wait_nanos.fetch_add(nanos, Ordering::Relaxed);
                 match result {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) | Err(_) => return Err(self.rejected()),
+                    Some(Ok(permit)) => permit,
+                    _ => return Err(self.rejected()),
                 }
             }
             Err(tokio::sync::TryAcquireError::Closed) => return Err(self.rejected()),
         };
+
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         Ok(CapacityPermit {
             owner: self,

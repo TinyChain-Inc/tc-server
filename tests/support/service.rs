@@ -30,7 +30,6 @@ pub(crate) fn definition(table: bool) -> tc_ir::Scalar {
             vec![BTreeColumnSchema {
                 name: "key".into(),
                 dtype,
-                max_size: None,
             }]
             .try_into()
             .unwrap(),

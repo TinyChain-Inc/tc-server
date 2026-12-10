@@ -84,13 +84,6 @@ fn deadline_is_one_absolute_budget() {
     );
 }
 
-#[test]
-fn execution_limits_must_be_nonzero_and_consistent() {
-    let mut limits = HostLimits::default();
-    limits.execution.wasm_result_bytes = limits.execution.wasm_memory_bytes + 1;
-    assert!(HostResources::new(limits).is_err());
-}
-
 #[tokio::test]
 async fn deadline_run_flattens_results_and_preserves_timeout_errors() {
     let value = Deadline::after(Duration::from_secs(1))
@@ -136,6 +129,10 @@ fn invalid_admission_capacity_and_deadlines_return_errors() {
 
     let mut limits = HostLimits::default();
     limits.execution.request_deadline = Duration::MAX;
+    assert!(HostResources::new(limits).is_err());
+
+    let mut limits = HostLimits::default();
+    limits.execution.wasm_result_bytes = limits.execution.wasm_memory_bytes + 1;
     assert!(HostResources::new(limits).is_err());
     assert!(HostResources::new(HostLimits::default()).is_ok());
 }

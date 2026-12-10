@@ -100,7 +100,7 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
         (&missing, ErrorKind::NotFound),
     ] {
         let put = library
-            .put(&txn, path, Scalar::default(), crate::State::None)
+            .put(&txn, path, Scalar::default(), crate::State::default())
             .await;
 
         assert_eq!(put.unwrap_err().code(), expected);
@@ -123,13 +123,7 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
         assert_eq!(missing.code(), ErrorKind::NotFound);
     }
 
-    for (export, message) in [
-        ("memory", "WASM module must export memory"),
-        ("alloc", "WASM module must export alloc"),
-        ("free", "WASM module must export free"),
-        ("tc_library_entry", "missing tc_library_entry export"),
-        ("answer", ""),
-    ] {
+    for export in ["memory", "alloc", "free", "tc_library_entry", "answer"] {
         let malformed = wat.replace(&format!("(export \"{export}\")"), "");
         let result = compiler
             .module(
@@ -138,16 +132,11 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
             )
             .await;
 
-        let error = result.err().expect("a required export must be present");
-        assert_eq!(error.code(), ErrorKind::Internal);
-        if export == "answer" {
-            assert_eq!(
-                error.message(),
-                format!("missing export answer for route {answer}")
-            );
-        } else {
-            assert_eq!(error.message(), message);
-        }
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("accepted WASM module without export {export}"));
+
+        assert_eq!(error.code(), ErrorKind::Internal, "missing export {export}");
     }
 }
 

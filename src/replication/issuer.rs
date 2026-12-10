@@ -1,18 +1,17 @@
 use aes_gcm_siv::{Aes256GcmSiv, Key, KeyInit};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use destream::{de, en};
-use futures::TryStreamExt;
+use futures::StreamExt;
 use tc_error::TCError;
 use tc_ir::TxnId;
 #[cfg(feature = "http-client")]
 use umask::USER_EXEC;
 
+use super::Replica;
+use super::crypto::{decrypt, encrypt_with_key};
 #[cfg(feature = "http-client")]
 use crate::Claim;
 use crate::auth::{Actor, KeyringActorResolver};
-use super::Replica;
-use super::crypto::{decrypt, encrypt_with_key};
 
 const MAX_BOOTSTRAP_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -189,6 +188,7 @@ impl ReplicationIssuer {
     pub(crate) async fn bootstrap_requests(
         &self,
         txn_id: TxnId,
+        expires: std::time::SystemTime,
         resource: &pathlink::Link,
         identity: &Replica,
     ) -> tc_error::TCResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -200,19 +200,7 @@ impl ReplicationIssuer {
             USER_EXEC,
         ));
 
-        let signed = self
-            .authority
-            .sign(
-                crate::auth::Token::new(
-                    self.authority.host().clone(),
-                    std::time::SystemTime::now(),
-                    std::time::Duration::from_secs(30),
-                    self.authority.actor_id().to_string(),
-                    grants,
-                )
-                .map_err(|error| TCError::unauthorized(error.to_string()))?,
-            )
-            .map_err(|error| TCError::unauthorized(error.to_string()))?;
+        let signed = self.authority.sign_until(expires, grants)?;
 
         let request = (
             resource.to_string(),
@@ -268,17 +256,19 @@ async fn encode_message<T>(value: &T) -> tc_error::TCResult<Vec<u8>>
 where
     T: for<'en> en::ToStream<'en>,
 {
-    destream_json::encode(value)
-        .map_err(|error| TCError::internal(format!("encode bootstrap message: {error}")))?
-        .map_err(|error| TCError::internal(format!("encode bootstrap message: {error}")))
-        .try_fold(Vec::new(), |mut bytes, chunk| async move {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BOOTSTRAP_MESSAGE_BYTES {
-                return Err(TCError::bad_request("bootstrap message exceeds its bound"));
-            }
-            bytes.extend_from_slice(&chunk);
-            Ok(bytes)
-        })
-        .await
+    let encode_error = |error| TCError::internal(format!("encode bootstrap message: {error}"));
+    let mut stream = destream_json::encode(value).map_err(encode_error)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(encode_error)?;
+        if chunk.len() > MAX_BOOTSTRAP_MESSAGE_BYTES - bytes.len() {
+            return Err(TCError::bad_request("bootstrap message exceeds its bound"));
+        }
+
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(bytes)
 }
 
 async fn decode_message<T>(bytes: Vec<u8>, label: &str) -> tc_error::TCResult<T>

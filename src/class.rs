@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use pathlink::{Link, PathSegment};
 use tc_error::{TCError, TCResult};
-use tc_ir::{DeleteHandler, GetHandler, Handler, PostHandler, PutHandler, Route, Transact, TxnId};
-use tc_state::{ClassBody, ClassDef};
+use tc_ir::{GetHandler, Handler, PostHandler, PutHandler, Route, Transact, TxnId};
+use tc_state::ClassDef;
 
 use crate::storage::ApplicationBlock;
 
@@ -21,38 +21,28 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
         Some(Box::new(move |txn, key, value| {
             Box::pin(async move {
                 let (identity, definition) = crate::literal::into_put(key, value)?;
-                let segments = crate::uri::validate_identity(&identity, "class")?;
-                if !txn.may_mutate(&identity, self.0.path()) {
-                    return Err(TCError::unauthorized("unauthorized Class install"));
-                }
-                let body = ClassBody::try_from(definition.clone())
-                    .map_err(|error| TCError::bad_request(error.to_string()))?;
-
-                let class = ClassDef::from_body(identity.clone(), body);
-                let conflict_identity = identity.clone();
-                let path = identity.path()[1..].to_vec();
                 self.0
                     .clone()
                     .create_item_if_absent(
                         txn,
-                        &path,
-                        &segments,
-                        class,
-                        move |existing, expected| {
-                            (existing.class == *expected).then_some(()).ok_or_else(|| {
-                                TCError::conflict(format!(
-                                    "immutable Class version {conflict_identity} has conflicting content"
-                                ))
-                            })
+                        &identity,
+                        || {
+                            let class =
+                                ClassDef::from_definition(identity.clone(), definition.clone())
+                                    .map_err(|error| TCError::bad_request(error.to_string()))?;
+
+                            Ok((class, definition))
                         },
-                        move |class| {
-                            (
+                        |existing, (class, _)| existing.class.digest() == class.digest(),
+                        |(class, definition)| async {
+                            class.validate_install(txn).await?;
+                            Ok((
                                 (
-                                    tc_ir::Scalar::from(tc_value::Value::from(identity)),
+                                    tc_ir::Scalar::from(tc_value::Value::from(identity.clone())),
                                     crate::State::from(definition),
                                 ),
                                 move |storage| Class::create(txn.id(), storage, class),
-                            )
+                            ))
                         },
                     )
                     .await
@@ -64,7 +54,7 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
 #[derive(Clone)]
 pub(crate) struct Class {
     storage: txfs::Dir<TxnId, ApplicationBlock>,
-    class: ClassDef,
+    class: Arc<ClassDef>,
     scope: Arc<crate::txn::DependencyScope>,
 }
 
@@ -78,10 +68,10 @@ impl Class {
             .create_file(
                 txn_id,
                 MANIFEST.parse().expect("manifest file name"),
-                ApplicationBlock::Manifest(
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
                     class.identity().clone(),
-                    Box::new(class.body().definition()),
-                ),
+                    class.definition(),
+                ))),
             )
             .await
             .map_err(TCError::from)?;
@@ -113,15 +103,16 @@ impl Class {
             .await
             .map_err(TCError::from)?;
 
-        let ApplicationBlock::Manifest(identity, definition) = &*block else {
+        let ApplicationBlock::Manifest(definition) = &*block else {
             return Err(TCError::bad_request("unsupported Class layout"));
         };
 
+        let crate::Definition(identity, definition) = definition.as_ref();
+
         crate::uri::validate_identity(identity, "class")?;
-        let body = ClassBody::try_from(tc_ir::Scalar::clone(definition))
+        let class = ClassDef::from_definition(identity.clone(), definition.clone())
             .map_err(|error| TCError::bad_request(error.to_string()))?;
 
-        let class = ClassDef::from_body(identity.clone(), body);
         Ok(Self::new(storage, class))
     }
 
@@ -133,7 +124,7 @@ impl Class {
 
         Self {
             storage,
-            class,
+            class: Arc::new(class),
             scope: Arc::new(scope),
         }
     }
@@ -146,7 +137,7 @@ impl Class {
         self.class.identity()
     }
 
-    pub(crate) fn definition(&self) -> &ClassDef {
+    pub(crate) fn definition(&self) -> &Arc<ClassDef> {
         &self.class
     }
 }
@@ -166,6 +157,25 @@ impl Transact for Class {
 }
 
 impl crate::cluster::DirItem for Class {
+    async fn validate_delete(
+        &self,
+        namespace: &crate::cluster::Dir<Self>,
+        txn: &crate::TxnHandle,
+    ) -> TCResult<()> {
+        namespace
+            .visit_items(txn.id(), &mut |class| {
+                if class.class.extends() == self.identity() {
+                    return Err(TCError::conflict(format!(
+                        "Class is a parent of {}",
+                        class.identity()
+                    )));
+                }
+
+                Ok(())
+            })
+            .await
+    }
+
     fn identity(&self) -> &Link {
         self.identity()
     }
@@ -200,7 +210,7 @@ impl<'a> Handler<'a, crate::State> for &'a Class {
         'txn: 'a,
     {
         let class = *self;
-        Box::new(&class.class).get()
+        Box::new(class.class.as_ref()).get()
     }
 
     fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, crate::State>>
@@ -208,17 +218,6 @@ impl<'a> Handler<'a, crate::State> for &'a Class {
         'txn: 'a,
     {
         let class = *self;
-        Box::new(&class.class).post()
-    }
-
-    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(
-                async move { crate::literal::check_delete(txn, self.identity(), &key, "Class") },
-            )
-        }))
+        Box::new(class.class.as_ref()).post()
     }
 }

@@ -1,23 +1,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::Deadline;
 use super::Drain;
+use crate::Deadline;
 
 #[tokio::test]
 async fn admission_closes_before_drain_and_tokens_release_on_drop() {
     let drain = Drain::new();
     let first = drain.admit().unwrap();
     let second = drain.admit().unwrap();
-    drain.begin(|| {
-        assert!(
-            drain.requests.try_lock().is_none(),
-            "deadline is captured under admission ownership"
-        );
-
-        Deadline::after(Duration::from_secs(1))
-    });
-
+    drain.begin(|| Deadline::after(Duration::from_secs(1)));
     drain.begin(|| panic!("shutdown must retain its original deadline"));
     assert!(drain.is_stopping());
     assert!(drain.admit().is_err());

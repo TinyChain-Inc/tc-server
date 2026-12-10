@@ -6,7 +6,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use pathlink::{PathBuf, PathSegment};
 use tc_error::{TCError, TCResult};
-use tc_ir::{Route, Transact, TxnId};
+use tc_ir::{Handler, Route, Transact, TxnId};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::replication::ClusterGateway;
@@ -28,6 +28,14 @@ pub(crate) use replicas::replica_put_state;
 
 const REPLICAS: &str = "replicas";
 
+fn is_replica_route(path: &[PathSegment]) -> bool {
+    path.first()
+        .is_some_and(|segment| segment.as_str() == REPLICAS)
+}
+
+type ClusterRoute<'a, T> =
+    fn(&'a Cluster<T>, &[PathSegment]) -> Option<Box<dyn Handler<'a, crate::State> + 'a>>;
+
 /// Hash a resource's transaction-visible state using `async_hash` composition.
 pub(crate) trait AsyncHash: Send + Sync {
     fn hash(&self, txn: &crate::TxnHandle) -> impl Future<Output = TCResult<[u8; 32]>> + Send;
@@ -38,7 +46,22 @@ pub(crate) trait DirItem:
 {
     fn identity(&self) -> &pathlink::Link;
 
+    fn validate_delete(
+        &self,
+        _namespace: &dir::Dir<Self>,
+        _txn: &crate::TxnHandle,
+    ) -> impl std::future::Future<Output = tc_error::TCResult<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn bind(&self, txn: &crate::TxnHandle) -> crate::TxnHandle;
+
+    fn route_in_cluster<'a>(
+        cluster: &'a Cluster<Self>,
+        path: &[PathSegment],
+    ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
+        cluster.state().route(path)
+    }
 
     /// Immutable definitions are already installed by the tree walk.
     #[cfg(feature = "http-client")]
@@ -121,15 +144,16 @@ impl<T> Cluster<T> {
 
 impl<T> Cluster<T>
 where
-    T: Clone + Route<crate::State> + Transact + AsyncHash,
+    T: Clone + Transact + AsyncHash,
 {
-    pub(crate) async fn invoke(
-        &self,
-        txn: &crate::TxnHandle,
+    pub(super) async fn invoke<'a>(
+        &'a self,
+        txn: &'a crate::TxnHandle,
         suffix: Box<[PathSegment]>,
         method: tc_ir::Method,
         body: Option<crate::State>,
         target: &str,
+        route: ClusterRoute<'a, T>,
     ) -> TCResult<Option<crate::State>> {
         if self
             .decide_request(txn, &suffix, method, body.is_some())
@@ -144,11 +168,23 @@ where
             ));
         }
 
-        let handler = self
-            .route(&suffix)
-            .ok_or_else(|| TCError::not_found(target))?;
+        let handler = route(self, &suffix).ok_or_else(|| TCError::not_found(target))?;
+
         let state = crate::kernel::invoke_handler(handler, txn, method, body).await?;
         Ok(Some(state))
+    }
+}
+
+impl<T: DirItem> Cluster<T> {
+    fn route_item<'a>(
+        &'a self,
+        path: &[PathSegment],
+    ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
+        if is_replica_route(path) {
+            self.replica_handler(path, None)
+        } else {
+            T::route_in_cluster(self, path)
+        }
     }
 }
 
@@ -169,7 +205,7 @@ where
             return Err(TCError::conflict("a locked transaction cannot accept work"));
         }
 
-        let owner = claims.owner.expect("claimed transaction owner");
+        let owner = claims.owner.as_ref().expect("claimed transaction owner");
         let current_leader = claims.leaders.get(&self.path).expect("claimed leader");
         if current_leader != leader {
             return Err(TCError::conflict(
@@ -184,7 +220,7 @@ where
             .as_ref()
             .ok_or_else(|| TCError::conflict("namespace structure is reserved"))?;
 
-        if entry.owner != owner || entry.leader != *leader {
+        if entry.owner != *owner || entry.leader != *leader {
             return Err(TCError::conflict(
                 "resource transaction has different ownership",
             ));

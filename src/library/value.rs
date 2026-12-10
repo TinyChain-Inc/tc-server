@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use pathlink::{Link, PathSegment};
 use tc_error::{TCError, TCResult};
-use tc_ir::{DeleteHandler, GetHandler, Handler, Map, PutHandler, Route, Scalar, Transact, TxnId};
+use tc_ir::{GetHandler, Handler, Map, PutHandler, Route, Scalar, Transact, TxnId, Typed};
 
 use crate::storage::ApplicationBlock;
 
@@ -78,37 +78,27 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
                     }
                 };
 
-                let segments = crate::uri::validate_identity(&identity, "lib")?;
-                if !txn.may_mutate(&identity, self.libraries.path()) {
-                    return Err(TCError::unauthorized("unauthorized Library install"));
-                }
-
-                let analysis = crate::ir::compile_ir_library(definition.clone())?;
-                let (runtime, bytes) = match module {
-                    #[cfg(feature = "wasm")]
-                    Some((bytes, module)) => {
-                        (LibraryRuntime::wasm(analysis.members, module)?, Some(bytes))
-                    }
-                    None => (LibraryRuntime::Json(analysis.members), None),
-                    #[cfg(not(feature = "wasm"))]
-                    Some(never) => match never {},
-                };
-
                 self.libraries
                     .clone()
                     .create_item_if_absent(
                         txn,
-                        &identity.path()[1..],
-                        &segments,
-                        runtime,
-                        |existing, runtime| {
-                            existing.runtime.same_content(runtime).then_some(()).ok_or_else(|| {
-                                TCError::conflict(format!(
-                                    "immutable Library version {identity} has conflicting content"
-                                ))
-                            })
+                        &identity,
+                        || {
+                            let analysis = crate::ir::compile_ir_library(definition.clone())?;
+                            let (runtime, bytes) = match module {
+                                #[cfg(feature = "wasm")]
+                                Some((bytes, module)) => {
+                                    (LibraryRuntime::wasm(analysis.members, module)?, Some(bytes))
+                                }
+                                None => (LibraryRuntime::Json(analysis.members), None),
+                                #[cfg(not(feature = "wasm"))]
+                                Some(never) => match never {},
+                            };
+
+                            Ok((runtime, bytes, definition, analysis.requirements))
                         },
-                        |runtime| {
+                        |existing, (runtime, _, _, _)| existing.runtime.hash() == runtime.hash(),
+                        |(runtime, bytes, definition, requirements)| async {
                             let (key, value) = match &bytes {
                                 Some(bytes) => (
                                     Scalar::default(),
@@ -120,16 +110,16 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
                                 ),
                             };
 
-                            ((key, value), |storage| {
+                            Ok(((key, value), |storage| {
                                 Library::create(
                                     txn.id(),
                                     storage,
                                     identity.clone(),
-                                    analysis.requirements,
+                                    requirements,
                                     runtime,
                                     bytes,
                                 )
-                            })
+                            }))
                         },
                     )
                     .await
@@ -182,13 +172,9 @@ impl LibraryRuntime {
         }
     }
 
-    fn same_content(&self, other: &Self) -> bool {
-        self.module_hash() == other.module_hash() && self.members() == other.members()
-    }
-
     fn hash(&self) -> [u8; 32] {
         let definition: [u8; 32] =
-            async_hash::Hash::<async_hash::Sha256>::hash(self.members()).into();
+            async_hash::Hash::<async_hash::Sha256>::hash(Typed(self.members())).into();
 
         async_hash::Hash::<async_hash::Sha256>::hash((definition, self.module_hash())).into()
     }
@@ -244,10 +230,10 @@ impl Library {
             .create_file(
                 txn_id,
                 MANIFEST.parse().expect("manifest file name"),
-                ApplicationBlock::Manifest(
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
                     identity.clone(),
-                    Box::new(Scalar::Map(runtime.members().clone())),
-                ),
+                    Scalar::Map(runtime.members().clone()),
+                ))),
             )
             .await?;
 
@@ -285,9 +271,11 @@ impl Library {
             .await
             .map_err(TCError::from)?;
 
-        let ApplicationBlock::Manifest(identity, definition) = &*block else {
+        let ApplicationBlock::Manifest(definition) = &*block else {
             return Err(TCError::bad_request("unsupported Library manifest"));
         };
+
+        let crate::Definition(identity, definition) = definition.as_ref();
 
         crate::uri::validate_identity(identity, "lib")?;
         let analysis = crate::ir::compile_ir_library(Scalar::clone(definition))?;
@@ -314,7 +302,7 @@ impl Library {
                         .module(Arc::clone(bytes), compiler.deadline())
                         .await?;
 
-                    if wasm.identity() != identity || wasm.definition() != definition.as_ref() {
+                    if wasm.identity() != identity || wasm.definition() != definition {
                         return Err(TCError::internal(
                             "embedded WASM definition does not match manifest.json",
                         ));
@@ -416,17 +404,6 @@ impl<'a> Handler<'a, crate::State> for &'a Library {
                     self.runtime.members().clone(),
                 )))
             })
-        }))
-    }
-
-    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(
-                async move { crate::literal::check_delete(txn, &self.identity, &key, "Library") },
-            )
         }))
     }
 }

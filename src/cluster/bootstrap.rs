@@ -205,16 +205,19 @@ impl<T: DirItem> Cluster<Dir<T>> {
                 .await?;
         }
 
-        self.gateway
-            .put(
-                &session.replica().endpoint,
-                session.token(),
-                &txn,
-                &replicas,
-                Scalar::from(tc_value::Value::from(identity.endpoint.clone())),
-                replica_put_state(identity, session.state_hash().to_string()),
-            )
-            .await?;
+        {
+            let _permit = txn.admit_outbound().await?;
+            self.gateway
+                .put(
+                    &session.replica().endpoint,
+                    session.token(),
+                    &txn,
+                    &replicas,
+                    Scalar::from(tc_value::Value::from(identity.endpoint.clone())),
+                    replica_put_state(identity, session.state_hash().to_string()),
+                )
+                .await?;
+        }
 
         let known = match entry {
             DirEntry::Dir(cluster) => cluster.replica_snapshot(txn.id()).await?,

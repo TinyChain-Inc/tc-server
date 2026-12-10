@@ -46,6 +46,38 @@ fn provider_discovery_rejects_missing_inputs_and_cycles() {
 }
 
 #[test]
+fn results_are_released_after_their_last_consumer() {
+    let input: Id = "input".parse().unwrap();
+    let left: Id = "left".parse().unwrap();
+    let right: Id = "right".parse().unwrap();
+    let capture: Id = "result".parse().unwrap();
+    let bytes: Arc<[u8]> = vec![1_u8; 16].into();
+    let retained = Arc::downgrade(&bytes);
+    let mut resolved = HashMap::from([(input, State::from(tc_value::Value::Bytes(bytes)))]);
+    let bindings = BTreeMap::from([
+        (left.clone(), dependency("$input")),
+        (right.clone(), dependency("$input")),
+        (
+            capture.clone(),
+            Scalar::Tuple(vec![dependency("$left"), dependency("$right")]),
+        ),
+    ]);
+
+    let mut schedule = Schedule::build(&capture, &bindings, &resolved, 10, 10).unwrap();
+    schedule.complete(&left, &mut resolved);
+    assert!(retained.upgrade().is_some());
+    let bytes: Arc<[u8]> = vec![2_u8; 16].into();
+    let intermediate = Arc::downgrade(&bytes);
+    resolved.insert(left, State::from(tc_value::Value::Bytes(bytes)));
+    schedule.complete(&right, &mut resolved);
+    assert!(retained.upgrade().is_none());
+    assert!(intermediate.upgrade().is_some());
+    assert!(schedule.ready.contains(&capture));
+    schedule.complete(&capture, &mut resolved);
+    assert!(intermediate.upgrade().is_none());
+}
+
+#[test]
 fn scheduler_bounds_edges_and_handles_a_deep_chain_iteratively() {
     let fan_in = BTreeMap::from([
         (

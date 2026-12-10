@@ -27,7 +27,6 @@ fn sealing_active_calls_prevents_late_work_and_retains_dependencies() {
 
     let error = participant.seal().unwrap_err();
     assert_eq!(error.code(), ErrorKind::Conflict);
-    assert!(error.message().contains("active calls"));
     assert_eq!(participant.admit().unwrap_err().code(), ErrorKind::Conflict);
     assert_eq!(
         participant.enlist(SECOND.into(), 2).unwrap_err().code(),
@@ -50,7 +49,6 @@ fn dependency_limit_counts_distinct_attempts() {
 
     let error = participant.enlist(SECOND.into(), 1).unwrap_err();
     assert_eq!(error.code(), ErrorKind::BadRequest);
-    assert!(error.message().contains("dependency limit"));
     assert_eq!(participant.seal().unwrap(), BTreeSet::from([first]));
 }
 

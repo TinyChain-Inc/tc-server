@@ -1,16 +1,15 @@
-use std::future::Future;
+use std::future::{Future, Ready, ready};
 use std::net::TcpListener;
 use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::Service;
 
-use crate::{Kernel, Method};
 use super::parse::{decode_body, parse_bearer_token};
 use super::response::method_not_allowed;
 use super::{Request, Response};
+use crate::{Kernel, Method};
 
 pub struct HttpServer {
     pub(super) kernel: Kernel,
@@ -19,10 +18,6 @@ pub struct HttpServer {
 impl HttpServer {
     pub fn new(kernel: Kernel) -> Self {
         Self { kernel }
-    }
-
-    fn into_service(self) -> MakeKernelService {
-        MakeKernelService::new(KernelService::new(self.kernel))
     }
 
     /// Serve until failure or explicit kernel shutdown, then join host work.
@@ -46,9 +41,24 @@ impl HttpServer {
         let result = match hyper::Server::from_tcp(listener) {
             Ok(server) => {
                 let stopping = kernel.clone();
+                let limits = kernel.http_resources().limits();
+                let timeout = limits.execution.request_deadline;
+                let server = server.http1_header_read_timeout(timeout);
+                #[cfg(feature = "http2")]
+                let server = server
+                    .http2_keep_alive_interval(timeout)
+                    .http2_keep_alive_timeout(timeout)
+                    .http2_max_concurrent_streams(
+                        u32::try_from(limits.ingress.in_flight_requests).unwrap_or(u32::MAX),
+                    );
+
                 let server = server
                     .executor(transport.clone())
-                    .serve(self.into_service())
+                    .serve(MakeKernelService {
+                        service: KernelService::new(self.kernel),
+                        waiting: None,
+                        permit: None,
+                    })
                     .with_graceful_shutdown(async move {
                         tokio::select! {
                             _ = shutdown => {},
@@ -172,35 +182,38 @@ impl Service<Request> for KernelService {
     }
 }
 
-#[derive(Clone)]
+type ConnectionPermit = crate::resources::CapacityPermit;
+
 struct MakeKernelService {
     service: KernelService,
-}
-
-impl MakeKernelService {
-    fn new(service: KernelService) -> Self {
-        Self { service }
-    }
+    waiting: Option<BoxFuture<'static, tc_error::TCResult<ConnectionPermit>>>,
+    permit: Option<ConnectionPermit>,
 }
 
 impl<T> Service<T> for MakeKernelService {
     type Response = ConnectionService;
     type Error = tc_error::TCError;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
 
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.permit.is_none() {
+            let wait = self.waiting.get_or_insert_with(|| {
+                let resources = self.service.kernel.http_resources().clone();
+                Box::pin(async move { resources.admit_connection().await })
+            });
+
+            self.permit = Some(std::task::ready!(wait.as_mut().poll(cx))?);
+            self.waiting = None;
+        }
+
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, _target: T) -> Self::Future {
-        let service = self.service.clone();
-        Box::pin(async move {
-            let permit = service.kernel.admit_connection().await?;
-            Ok(ConnectionService {
-                service,
-                _permit: permit,
-            })
-        })
+        ready(Ok(ConnectionService {
+            service: self.service.clone(),
+            _permit: self.permit.take().expect("Hyper polled accept readiness"),
+        }))
     }
 }
 

@@ -178,9 +178,11 @@ distributed decisions or terminating the host.
   Rollback, finalization, and expiry still require affected streams and guards
   to be released; retaining a result does not extend transaction expiry.
 - Local cutoff finalization recursively visits application roots and sends no
-  RPC. Failure withdraws readiness and terminates the host; uncertain canonical
-  storage is never retried. Shutdown drains requests and joins an active finalizer
-  before dropping the runtime. Recovery evidence and selection belong to Chain.
+  RPC. Failed resource finalization or uncertain frontier publication terminates
+  the host. Recoverable frontier or workspace cleanup errors retain the cutoff
+  and withdraw readiness until cleanup succeeds. Shutdown drains requests and
+  joins an active finalizer before dropping the runtime. Recovery evidence and
+  selection belong to Chain.
 - Distributed protocol state belongs to its exact `Cluster`. `replicas` is its
   sole reserved child and uses ordinary GET, PUT, and DELETE. Discovery provides
   candidates only; add no global peer registry, join/action endpoint, or adapter
