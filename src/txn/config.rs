@@ -47,12 +47,31 @@ impl ProtocolAuthority {
         self.actor
             .consume_and_sign(token, self.host.clone(), grants, now)
     }
+
+    pub(crate) fn sign_until(
+        &self,
+        expires: std::time::SystemTime,
+        grants: crate::auth::WireClaims,
+    ) -> tc_error::TCResult<crate::auth::SignedToken> {
+        let now = std::time::SystemTime::now();
+        let ttl = expires
+            .duration_since(now)
+            .map_err(|_| tc_error::TCError::conflict("transaction has expired"))?;
+
+        crate::auth::Token::new(
+            self.host.clone(),
+            now,
+            ttl,
+            self.actor.id().to_string(),
+            grants,
+        )
+        .and_then(|token| self.sign(token))
+        .map_err(|error| tc_error::TCError::unauthorized(error.to_string()))
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct TxnConfig {
-    ttl: Duration,
-    grace: Duration,
     protocol: ProtocolAuthority,
     workspace: Workspace,
     resources: crate::HostResources,
@@ -63,11 +82,8 @@ impl TxnConfig {
         authority: ProtocolAuthority,
         workspace: Workspace,
         resources: crate::HostResources,
-        ttl: Duration,
     ) -> Self {
         Self {
-            ttl,
-            grace: Duration::from_nanos(super::wire::MAX_INBOUND_TXN_CLOCK_SKEW_NANOS),
             protocol: authority,
             workspace,
             resources,
@@ -75,11 +91,7 @@ impl TxnConfig {
     }
 
     pub(super) fn ttl(&self) -> Duration {
-        self.ttl
-    }
-
-    pub(super) fn grace(&self) -> Duration {
-        self.grace
+        self.resources.limits().transaction_ttl
     }
 
     pub(super) fn protocol(&self) -> &ProtocolAuthority {

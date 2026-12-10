@@ -1,31 +1,35 @@
 use hyper::Body;
+use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::TxnId;
 
 pub(crate) async fn bootstrap_seed(
     seed: &str,
-    txn_id: TxnId,
+    txn: &crate::TxnHandle,
     resource: &pathlink::Link,
     identity: &super::Replica,
     issuer: &super::ReplicationIssuer,
-    deadline: crate::Deadline,
 ) -> TCResult<crate::cluster::BootstrapSession> {
+    let txn_id = txn.id();
+    let deadline = txn.deadline();
     let seed = super::normalize_peer(seed)?;
     let url = crate::http_client::peer_txn_url(&seed, crate::uri::HOST_ROOT, txn_id)?;
     let requests = issuer
-        .bootstrap_requests(txn_id, resource, identity)
+        .bootstrap_requests(txn_id, txn.bearer_expiry(), resource, identity)
         .await?;
+
     if requests.is_empty() {
         return Err(TCError::bad_gateway("bootstrap has no configured PSK"));
     }
     let mut last_error = None;
     for (nonce, ciphertext) in requests {
+        let permit = txn.admit_outbound().await?;
         let encoded = crate::http_body::json_body(tc_ir::Scalar::Tuple(vec![
-            tc_ir::Scalar::Value(tc_value::Value::Bytes(nonce.into())),
-            tc_ir::Scalar::Value(tc_value::Value::Bytes(ciphertext.into())),
+            tc_ir::Scalar::from(tc_value::Value::Bytes(nonce.into())),
+            tc_ir::Scalar::from(tc_value::Value::Bytes(ciphertext.into())),
         ]));
+
         match crate::http_client::send_http(
-            &hyper::Client::new(),
+            txn.http_client(),
             hyper::Method::GET,
             url.clone(),
             None,
@@ -50,6 +54,8 @@ pub(crate) async fn bootstrap_seed(
                         continue;
                     }
                 };
+
+                drop(permit);
                 let tc_ir::Scalar::Tuple(response) = scalar else {
                     return Err(TCError::bad_gateway(
                         "bootstrap response was not an encrypted tuple",
@@ -59,12 +65,14 @@ pub(crate) async fn bootstrap_seed(
                     response.try_into().map_err(|_| {
                         TCError::bad_gateway("bootstrap response must contain nonce and ciphertext")
                     })?;
-                let bytes = |value| match value {
-                    tc_ir::Scalar::Value(tc_value::Value::Bytes(bytes)) => Ok(bytes),
+
+                let bytes = |value| match tc_value::Value::opt_cast_from(value) {
+                    Some(tc_value::Value::Bytes(bytes)) => Ok(bytes),
                     _ => Err(TCError::bad_gateway(
                         "bootstrap encrypted fields must be bytes",
                     )),
                 };
+
                 let nonce = bytes(nonce)?;
                 let ciphertext = bytes(ciphertext)?;
                 match issuer
@@ -78,6 +86,7 @@ pub(crate) async fn bootstrap_seed(
             Err(error) => last_error = Some(error),
         }
     }
+
     Err(last_error.unwrap_or_else(|| TCError::bad_gateway("bootstrap failed")))
 }
 
@@ -88,22 +97,10 @@ pub(crate) async fn read_seed_state(
     target: &pathlink::Link,
     response_bound: usize,
 ) -> TCResult<crate::State> {
-    let deadline = txn.deadline();
-    let response = seed_response(seed, token, txn, target).await?;
-    let content_type = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
-    if content_type == Some("application/wasm") {
-        return crate::outbound_http::collect_bytes(response, deadline, response_bound)
-            .await
-            .map(|bytes| crate::State::from(tc_value::Value::Bytes(bytes)));
-    }
-
     // Definitions contain scalar declaration references, not allocated collections.
-    crate::outbound_http::decode(response, (), deadline, response_bound)
+    read_seed::<tc_ir::Scalar>(seed, token, txn, target, (), response_bound)
         .await
-        .map(crate::State::from_scalar)
+        .map(crate::State::from)
 }
 
 pub(crate) async fn read_seed_snapshot(
@@ -115,26 +112,29 @@ pub(crate) async fn read_seed_snapshot(
 ) -> TCResult<crate::State> {
     use tc_collection::StorageContext;
 
-    let response = seed_response(seed, token, txn, target).await?;
-    crate::outbound_http::decode(
-        response,
+    read_seed(
+        seed,
+        token,
+        txn,
+        target,
         txn.subcontext_unique(),
-        txn.deadline(),
         response_bound,
     )
     .await
 }
 
-async fn seed_response(
+async fn read_seed<T: destream::de::FromStream>(
     seed: &str,
     token: &str,
     txn: &crate::TxnHandle,
     target: &pathlink::Link,
-) -> TCResult<hyper::Response<Body>> {
-    let seed = super::normalize_peer(seed)?;
-    let url = crate::http_client::peer_txn_url(&seed, &target.to_string(), txn.id())?;
-    crate::http_client::send_http(
-        &hyper::Client::new(),
+    context: T::Context,
+    response_bound: usize,
+) -> TCResult<T> {
+    let url = crate::http_client::peer_txn_url(seed, &target.to_string(), txn.id())?;
+    let _permit = txn.admit_outbound().await?;
+    let response = crate::http_client::send_http(
+        txn.http_client(),
         hyper::Method::GET,
         url,
         Some(format!("Bearer {token}")),
@@ -142,5 +142,7 @@ async fn seed_response(
         Body::empty(),
         txn.deadline(),
     )
-    .await
+    .await?;
+
+    crate::outbound_http::decode(response, context, txn.deadline(), response_bound).await
 }

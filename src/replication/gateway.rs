@@ -31,7 +31,7 @@ pub trait ClusterGateway: Send + Sync + 'static {
         token: &str,
         txn: &crate::TxnHandle,
         resource: &pathlink::PathBuf,
-        commit: bool,
+        outcome: crate::TransactionOutcome,
     ) -> TCResult<()>;
 }
 
@@ -70,7 +70,7 @@ impl ClusterGateway for LocalClusterGateway {
         _token: &str,
         _txn: &crate::TxnHandle,
         _resource: &pathlink::PathBuf,
-        _commit: bool,
+        _outcome: crate::TransactionOutcome,
     ) -> TCResult<()> {
         Err(tc_error::TCError::bad_gateway("local cluster has no peers"))
     }

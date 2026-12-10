@@ -1,31 +1,27 @@
-use crate::State;
 use futures::{FutureExt, future::BoxFuture};
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::{IntoView, Map, Scalar, TxnId};
+use tc_ir::{Map, Scalar, TxnId};
 
-use crate::{Method, gateway::RpcGateway};
+use crate::gateway::RpcGateway;
+use crate::{Method, State};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[derive(Clone)]
-pub struct HttpGateway {
-    client: hyper::Client<hyper::client::HttpConnector, hyper::Body>,
+pub(crate) type HttpClient = hyper::Client<hyper::client::HttpConnector, hyper::Body>;
+
+pub(crate) fn client() -> HttpClient {
+    let mut connector = hyper::client::HttpConnector::new();
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    hyper::Client::builder().build(connector)
 }
+
+#[derive(Clone, Default)]
+pub struct HttpGateway;
 
 impl HttpGateway {
     pub fn new() -> Self {
-        let mut connector = hyper::client::HttpConnector::new();
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        Self {
-            client: hyper::Client::builder().build(connector),
-        }
-    }
-}
-
-impl Default for HttpGateway {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -36,11 +32,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         key: Scalar,
     ) -> BoxFuture<'static, TCResult<State>> {
-        let client = self.client.clone();
         async move {
-            let body = encode_state_body(State::from_scalar(key), txn.clone()).await?;
+            let body = encode_state_body(State::from(key), txn.clone()).await?;
             let response =
-                send_request(&client, Method::Get, target, &txn, "application/json", body).await?;
+                send_request(Method::Get, target, &txn, "application/json", body).await?;
+
             decode_state_response(response, &txn).await
         }
         .boxed()
@@ -53,22 +49,19 @@ impl RpcGateway for HttpGateway {
         key: Scalar,
         value: State,
     ) -> BoxFuture<'static, TCResult<()>> {
-        let client = self.client.clone();
         async move {
             let (content_type, body) = if crate::uri::is_application_root(&target) {
-                encode_application_put(key, value).await?
+                encode_application_put(key, value)?
             } else {
                 (
                     "application/json",
-                    encode_state_body(
-                        State::Tuple(vec![State::from_scalar(key), value]),
-                        txn.clone(),
-                    )
-                    .await?,
+                    encode_state_body(State::from(vec![State::from(key), value]), txn.clone())
+                        .await?,
                 )
             };
-            let response =
-                send_request(&client, Method::Put, target, &txn, content_type, body).await?;
+
+            let response = send_request(Method::Put, target, &txn, content_type, body).await?;
+
             crate::outbound_http::consume(response, txn.deadline(), txn.request_body_limit(), false)
                 .await
         }
@@ -81,18 +74,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         params: Map<State>,
     ) -> BoxFuture<'static, TCResult<State>> {
-        let client = self.client.clone();
         async move {
-            let body = encode_state_body(State::Map(params), txn.clone()).await?;
-            let response = send_request(
-                &client,
-                Method::Post,
-                target,
-                &txn,
-                "application/json",
-                body,
-            )
-            .await?;
+            let body = encode_state_body(State::from(params), txn.clone()).await?;
+            let response =
+                send_request(Method::Post, target, &txn, "application/json", body).await?;
+
             crate::outbound_http::decode(
                 response,
                 txn.clone(),
@@ -110,18 +96,11 @@ impl RpcGateway for HttpGateway {
         txn: crate::txn::TxnHandle,
         key: Scalar,
     ) -> BoxFuture<'static, TCResult<()>> {
-        let client = self.client.clone();
         async move {
-            let body = encode_state_body(State::from_scalar(key), txn.clone()).await?;
-            let response = send_request(
-                &client,
-                Method::Delete,
-                target,
-                &txn,
-                "application/json",
-                body,
-            )
-            .await?;
+            let body = encode_state_body(State::from(key), txn.clone()).await?;
+            let response =
+                send_request(Method::Delete, target, &txn, "application/json", body).await?;
+
             crate::outbound_http::consume(response, txn.deadline(), txn.request_body_limit(), false)
                 .await
         }
@@ -129,25 +108,25 @@ impl RpcGateway for HttpGateway {
     }
 }
 
-pub(crate) async fn encode_application_put(
+pub(crate) fn encode_application_put(
     key: Scalar,
     value: State,
 ) -> TCResult<(&'static str, hyper::Body)> {
-    match value {
-        State::Scalar(Scalar::Value(tc_value::Value::Bytes(module)))
-            if matches!(key, Scalar::Value(tc_value::Value::None)) =>
-        {
-            Ok((
-                "application/wasm",
-                hyper::Body::from(bytes::Bytes::from_owner(module)),
-            ))
-        }
-        value => {
-            let Scalar::Value(tc_value::Value::Link(identity)) = key else {
+    match (key, value) {
+        (
+            Scalar::Value(tc_value::Value::None),
+            State::Scalar(Scalar::Value(tc_value::Value::Bytes(module))),
+        ) => Ok((
+            "application/wasm",
+            hyper::Body::from(bytes::Bytes::from_owner(module)),
+        )),
+        (key, value) => {
+            let Some(tc_value::Value::Link(identity)) = tc_value::Value::opt_cast_from(key) else {
                 return Err(TCError::bad_request(
                     "application PUT requires an identity Link key",
                 ));
             };
+
             let definition = Scalar::try_cast_from(value, |_| {
                 TCError::bad_request("application PUT requires a scalar definition")
             })?;
@@ -170,7 +149,7 @@ impl crate::replication::ClusterGateway for HttpGateway {
         value: State,
     ) -> TCResult<()> {
         let (content_type, body) = if crate::uri::is_application_root(target) {
-            encode_application_put(key, value).await?
+            encode_application_put(key, value)?
         } else {
             let value = Scalar::try_cast_from(value, |_| {
                 TCError::bad_request("replicated PUT requires a scalar value")
@@ -178,8 +157,9 @@ impl crate::replication::ClusterGateway for HttpGateway {
             let body = crate::http_body::json_body(Scalar::Tuple(vec![key, value]));
             ("application/json", body)
         };
+
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
                 hyper::Method::PUT,
                 peer_txn_url(peer, &target.to_string(), txn.id())?,
@@ -203,7 +183,7 @@ impl crate::replication::ClusterGateway for HttpGateway {
     ) -> TCResult<()> {
         let body = crate::http_body::json_body(key);
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
                 hyper::Method::DELETE,
                 peer_txn_url(peer, &target.to_string(), txn.id())?,
@@ -223,17 +203,17 @@ impl crate::replication::ClusterGateway for HttpGateway {
         token: &str,
         txn: &crate::TxnHandle,
         resource: &pathlink::PathBuf,
-        commit: bool,
+        outcome: crate::TransactionOutcome,
     ) -> TCResult<()> {
         send_peer_request(
-            &self.client,
+            txn.http_client(),
             build_http_request(
-                if commit {
-                    hyper::Method::PUT
-                } else {
-                    hyper::Method::DELETE
-                },
-                peer_txn_url(peer, &resource.to_string(), txn.id())?,
+                http_method(outcome.method()),
+                peer_txn_url(
+                    peer,
+                    &pathlink::ToUrl::from(&resource[..]).to_string(),
+                    txn.id(),
+                )?,
                 Some(format!("Bearer {token}")),
                 None,
                 hyper::Body::empty(),
@@ -270,7 +250,6 @@ pub(crate) fn peer_txn_url(peer: &str, path: &str, txn_id: TxnId) -> TCResult<St
 }
 
 async fn send_request(
-    client: &hyper::Client<hyper::client::HttpConnector, hyper::Body>,
     method: Method,
     target: pathlink::Link,
     txn: &crate::TxnHandle,
@@ -281,7 +260,7 @@ async fn send_request(
         .map_err(|error| TCError::bad_request(format!("invalid RPC target: {error}")))?;
     let uri = crate::uri::append_kernel_txn_id(&mut url, txn.id())?;
     send_http(
-        client,
+        txn.http_client(),
         http_method(method),
         uri,
         txn.authorization_header(),
@@ -354,7 +333,7 @@ fn http_method(method: Method) -> hyper::Method {
 }
 
 async fn encode_state_body(state: State, txn: crate::TxnHandle) -> TCResult<hyper::Body> {
-    let view = state.into_view(txn).await?;
+    let view = txn.view(state, txn.deadline()).await?;
     Ok(crate::http_body::json_body(view))
 }
 
@@ -362,20 +341,6 @@ async fn decode_state_response(
     response: hyper::Response<hyper::Body>,
     txn: &crate::TxnHandle,
 ) -> TCResult<State> {
-    let content_type = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
-    if content_type == Some("application/wasm") {
-        let bytes = crate::outbound_http::collect_bytes(
-            response,
-            txn.deadline(),
-            txn.application_body_limit(),
-        )
-        .await?;
-        return Ok(State::from(tc_value::Value::Bytes(bytes)));
-    }
-
     crate::outbound_http::decode(
         response,
         txn.clone(),
