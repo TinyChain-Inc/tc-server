@@ -2,6 +2,11 @@ use hyper::Body;
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
 
+use crate::{
+    http::{ContentType, Format},
+    http_client::build_http_request,
+};
+
 pub(crate) async fn bootstrap_seed(
     seed: &str,
     txn: &crate::TxnHandle,
@@ -23,21 +28,23 @@ pub(crate) async fn bootstrap_seed(
     let mut last_error = None;
     for (nonce, ciphertext) in requests {
         let permit = txn.admit_outbound().await?;
-        let encoded = crate::http_body::json_body(tc_ir::Scalar::Tuple(vec![
+        let encoded = Format::Tbon.body(tc_ir::Scalar::Tuple(vec![
             tc_ir::Scalar::from(tc_value::Value::Bytes(nonce.into())),
             tc_ir::Scalar::from(tc_value::Value::Bytes(ciphertext.into())),
         ]));
 
-        match crate::http_client::send_http(
-            txn.http_client(),
+        let request = build_http_request(
             hyper::Method::GET,
             url.clone(),
             None,
-            Some("application/json"),
+            Some(ContentType::State(Format::Tbon)),
             encoded,
-            deadline,
-        )
-        .await
+        )?;
+
+        match txn
+            .http_client()
+            .request_response(request, deadline, crate::literal::MAX_DEFINITION_BYTES)
+            .await
         {
             Ok(response) => {
                 let scalar: tc_ir::Scalar = match crate::outbound_http::decode(
@@ -133,16 +140,18 @@ async fn read_seed<T: destream::de::FromStream>(
 ) -> TCResult<T> {
     let url = crate::http_client::peer_txn_url(seed, &target.to_string(), txn.id())?;
     let _permit = txn.admit_outbound().await?;
-    let response = crate::http_client::send_http(
-        txn.http_client(),
+    let request = build_http_request(
         hyper::Method::GET,
         url,
         Some(format!("Bearer {token}")),
         None,
         Body::empty(),
-        txn.deadline(),
-    )
-    .await?;
+    )?;
+
+    let response = txn
+        .http_client()
+        .request_response(request, txn.deadline(), response_bound)
+        .await?;
 
     crate::outbound_http::decode(response, context, txn.deadline(), response_bound).await
 }

@@ -1,9 +1,15 @@
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use tc_error::{Pressure, PressureReason, TCError, TCResult};
+use tc_ir::{Id, Map, Scalar};
+use tc_value::Value;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -100,7 +106,8 @@ impl Default for HostLimits {
 pub struct Deadline(Instant);
 
 impl Deadline {
-    pub(crate) fn at(instant: Instant) -> Self {
+    /// Construct a deadline from an absolute monotonic clock instant.
+    pub fn at(instant: Instant) -> Self {
         Self(instant)
     }
 
@@ -242,7 +249,7 @@ impl HostResources {
         Ok(Self {
             inner: Arc::new(HostResourcesInner {
                 #[cfg(feature = "http-client")]
-                http: crate::http_client::client(),
+                http: crate::http_client::HttpClient::new()?,
                 limits,
                 requests,
                 connections,
@@ -304,8 +311,8 @@ impl HostResources {
             })
     }
 
-    pub(crate) fn state(&self) -> crate::State {
-        crate::State::Tuple(
+    pub(crate) fn metrics(&self) -> Scalar {
+        Scalar::Tuple(
             [
                 &self.inner.requests,
                 &self.inner.connections,
@@ -313,7 +320,7 @@ impl HostResources {
                 &self.inner.outbound,
             ]
             .into_iter()
-            .map(|capacity| capacity_state(capacity.snapshot()))
+            .map(|capacity| capacity_metrics(capacity.snapshot()))
             .collect(),
         )
     }
@@ -358,30 +365,21 @@ fn validate_execution_limits(limits: &ExecutionLimits) -> TCResult<()> {
     Ok(())
 }
 
-fn capacity_state(snapshot: CapacitySnapshot) -> crate::State {
-    use tc_ir::{Id, Map};
-    use tc_value::Value;
-
-    let entry = |name: &str, value| -> (Id, crate::State) {
+fn capacity_metrics(snapshot: CapacitySnapshot) -> Scalar {
+    let entry = |name: &str, value: Scalar| -> (Id, Scalar) {
         (name.parse().expect("capacity field"), value)
     };
 
-    crate::State::from(Map::from_iter([
-        entry(
-            "resource",
-            crate::State::from(Value::from(snapshot.resource)),
-        ),
-        entry("limit", crate::State::from(snapshot.limit as u64)),
-        entry("in_flight", crate::State::from(snapshot.in_flight as u64)),
-        entry("wait_count", crate::State::from(snapshot.wait_count)),
-        entry("wait_time_ms", crate::State::from(snapshot.wait_time_ms)),
-        entry(
-            "rejection_count",
-            crate::State::from(snapshot.rejection_count),
-        ),
+    Scalar::Map(Map::from_iter([
+        entry("resource", Value::from(snapshot.resource).into()),
+        entry("limit", (snapshot.limit as u64).into()),
+        entry("in_flight", (snapshot.in_flight as u64).into()),
+        entry("wait_count", snapshot.wait_count.into()),
+        entry("wait_time_ms", snapshot.wait_time_ms.into()),
+        entry("rejection_count", snapshot.rejection_count.into()),
         entry(
             "best_effort_drop_count",
-            crate::State::from(snapshot.best_effort_drop_count),
+            snapshot.best_effort_drop_count.into(),
         ),
     ]))
 }

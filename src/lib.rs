@@ -44,8 +44,9 @@ pub use self::gateway::LocalRpcGateway;
 pub use self::http::HttpServer;
 #[cfg(feature = "http-client")]
 pub use self::http_client::HttpGateway;
-pub use self::kernel::{BodyContract, BoundRequest, HostServices, Kernel, Method};
-pub use self::literal::{Definition, wasm_installation};
+pub use self::kernel::{BodyContract, BoundRequest, HostServices, Kernel, KernelOptions, Method};
+pub use self::literal::Definition;
+pub(crate) use self::literal::wasm_installation;
 pub use self::resources::{
     Deadline, ExecutionLimits, HostLimits, HostResources, IngressLimits, StorageLimits,
 };

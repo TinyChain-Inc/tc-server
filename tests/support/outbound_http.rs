@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::Format;
 
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -9,12 +10,13 @@ async fn preserves_remote_pressure_metadata() {
         tc_error::Pressure::new("/host/resource/rpc", tc_error::PressureReason::Saturated)
             .with_retry_after_ms(250),
     );
-    let encoded = destream_json::encode(error.clone()).unwrap();
     let response = hyper::Response::builder()
         .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
-        .body(hyper::Body::wrap_stream(encoded))
+        .header(hyper::header::CONTENT_TYPE, "Application/Tbon; version=1")
+        .body(Format::Tbon.body(error))
         .unwrap();
-    let decoded = match success_body(response, crate::Deadline::after(DEFAULT_TIMEOUT), 1024).await
+
+    let decoded = match check_status(response, crate::Deadline::after(DEFAULT_TIMEOUT), 1024).await
     {
         Ok(_) => panic!("expected remote error"),
         Err(error) => error,
@@ -32,9 +34,11 @@ async fn rejects_noncanonical_remote_errors() {
         .status(hyper::StatusCode::BAD_REQUEST)
         .body(hyper::Body::from("not JSON"))
         .unwrap();
-    let error = match success_body(response, crate::Deadline::after(DEFAULT_TIMEOUT), 1024).await {
+
+    let error = match check_status(response, crate::Deadline::after(DEFAULT_TIMEOUT), 1024).await {
         Ok(_) => panic!("expected malformed remote error"),
         Err(error) => error,
     };
+
     assert_eq!(error.code(), tc_error::ErrorKind::BadGateway);
 }

@@ -40,6 +40,7 @@ safecast = "0.2"
 number-general = { path = "../deps/number-general", version = "0.14" }
 get-size = "0.1"
 log = "0.4"
+tbon = { path = "../deps/tbon", optional = true }
 
 [dependencies.wasmtime]
 version = "15"
@@ -67,6 +68,21 @@ default-features = false
 features = ["http1", "runtime", "stream"]
 optional = true
 
+[dependencies.hyper-rustls]
+version = "0.24"
+default-features = false
+features = ["http1", "tokio-runtime", "tls12"]
+optional = true
+
+[dependencies.rustls]
+version = "0.21"
+default-features = false
+optional = true
+
+[dependencies.rustls-native-certs]
+version = "0.6"
+optional = true
+
 [dependencies.tokio]
 version = "1"
 features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal"]
@@ -79,11 +95,11 @@ optional = true
 [features]
 default = ["http-client", "http-server", "http2", "wasm"]
 # Outbound HTTP client support (for proxying requests to remote hosts).
-http-client = ["dep:http", "dep:hyper", "hyper/client"]
+http-client = ["dep:http", "dep:hyper", "hyper/client", "dep:hyper-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:tbon"]
 # Inbound HTTP server support (Hyper server + tower make_service wiring).
-http-server = ["dep:http", "dep:hyper", "hyper/server", "dep:tower"]
+http-server = ["dep:http", "dep:hyper", "hyper/server", "dep:tower", "dep:tbon"]
 # HTTP/2 support for whichever HTTP adapters are enabled.
-http2 = ["hyper?/http2"]
+http2 = ["hyper?/http2", "hyper-rustls?/http2"]
 wasm = ["dep:wasmtime"]
 mdns = ["dep:mdns-sd"]
 

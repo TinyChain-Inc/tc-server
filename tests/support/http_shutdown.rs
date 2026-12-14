@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use hyper::{Body, Request, rt::Executor};
+use hyper::{Body, Request, header, rt::Executor};
 use tower::Service;
 
 use super::{KernelService, Transport};
@@ -38,7 +38,7 @@ async fn enabled_http_protocols_stream_native_results_and_shutdown() {
         let path = pathlink::PathBuf::from(ADD);
         let request = Request::builder()
             .uri(format!("http://{address}{path}"))
-            .header("content-type", "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("[19,23]"))
             .unwrap();
 
@@ -49,7 +49,7 @@ async fn enabled_http_protocols_stream_native_results_and_shutdown() {
 
         assert_eq!(response.version(), version);
         assert_eq!(response.status(), hyper::StatusCode::OK);
-        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         let value: tc_value::Value = tokio::time::timeout(
             Duration::from_secs(5),
             destream_json::try_decode((), response.into_body()),
@@ -90,7 +90,7 @@ async fn expired_upload_releases_request_during_shutdown() {
             Request::builder()
                 .method("PUT")
                 .uri("/service")
-                .header("content-type", "application/json")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .unwrap(),
         ),
@@ -221,7 +221,7 @@ async fn shared_request_errors_release_admission_before_shutdown() {
     let kernel = crate::txn::test_kernel("shared-http-errors").await;
     let mut service = KernelService::new(kernel.clone());
     for (path, content_type, body) in [
-        ("/lib", "application/json", "{"),
+        ("/lib", "Application/Json; charset=utf-8", "{"),
         ("/class", "application/json", "{}"),
         ("/service", "application/json", "{}"),
         ("/lib", "application/wasm", ""),
@@ -233,7 +233,7 @@ async fn shared_request_errors_release_admission_before_shutdown() {
                 Request::builder()
                     .method(if path == "/state" { "GET" } else { "PUT" })
                     .uri(path)
-                    .header("content-type", content_type)
+                    .header(header::CONTENT_TYPE, content_type)
                     .body(Body::from(body))
                     .unwrap(),
             )
@@ -242,12 +242,58 @@ async fn shared_request_errors_release_admission_before_shutdown() {
 
         assert_eq!(
             response.status(),
-            hyper::StatusCode::BAD_REQUEST,
+            if content_type == "text/plain" {
+                hyper::StatusCode::UNSUPPORTED_MEDIA_TYPE
+            } else {
+                hyper::StatusCode::BAD_REQUEST
+            },
             "{path}: {content_type}"
         );
 
-        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         hyper::body::to_bytes(response.into_body()).await.unwrap();
+    }
+
+    for (accept, status, media_type) in [
+        ("application/tbon", 200, Some("application/tbon")),
+        (
+            "application/tbon, application/json",
+            200,
+            Some("application/json"),
+        ),
+        (
+            "application/json;q=0, */*;q=0.5",
+            200,
+            Some("application/tbon"),
+        ),
+        ("text/plain", 406, None),
+    ] {
+        let response = service
+            .call(
+                Request::builder()
+                    .uri(crate::uri::HOST_HEALTH)
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), status, "{accept}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.to_str().unwrap()),
+            media_type,
+        );
+
+        assert_eq!(response.headers()[header::VARY], "accept");
+        if media_type == Some("application/tbon") {
+            tbon::de::try_decode::<_, _, tc_ir::Scalar>((), response.into_body())
+                .await
+                .unwrap();
+        }
     }
 
     tokio::time::timeout(Duration::from_secs(5), kernel.shutdown())

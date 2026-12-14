@@ -477,7 +477,7 @@ where
                 }
 
                 let actual_hash = self.cluster.state.hash(txn).await?;
-                if hex::encode(actual_hash) != expected_hash {
+                if actual_hash != expected_hash {
                     return Err(TCError::conflict(
                         "replica state hash does not match this resource",
                     ));
@@ -597,7 +597,9 @@ pub(super) fn replicas_link(path: &pathlink::PathBuf) -> pathlink::Link {
     )
 }
 
-fn replica_value(value: crate::State) -> TCResult<(String, String, rjwt::AlgKind, String, String)> {
+fn replica_value(
+    value: crate::State,
+) -> TCResult<(String, String, rjwt::AlgKind, String, [u8; 32])> {
     let tc_state::State::Tuple(values) = value else {
         return Err(TCError::bad_request(
             "replica value must be [host, actor, algorithm, public_key, state_hash]",
@@ -617,7 +619,8 @@ fn replica_value(value: crate::State) -> TCResult<(String, String, rjwt::AlgKind
             .parse()
             .map_err(|error: rjwt::Error| TCError::bad_request(error.to_string()))?,
         state_string(key)?,
-        state_string(hash)?,
+        crate::replication::parse_state_hash(&state_string(hash)?)
+            .ok_or_else(|| TCError::bad_request("invalid replica state hash"))?,
     ))
 }
 
@@ -647,7 +650,7 @@ fn replica_state(replica: crate::replication::Replica) -> crate::State {
 
 pub(crate) fn replica_put_state(
     replica: &crate::replication::Replica,
-    state_hash: String,
+    state_hash: [u8; 32],
 ) -> crate::State {
     crate::State::Tuple(
         [
@@ -655,7 +658,7 @@ pub(crate) fn replica_put_state(
             replica.actor_id.clone(),
             replica.algorithm.name().to_string(),
             replica.public_key_b64.clone(),
-            state_hash,
+            hex::encode(state_hash),
         ]
         .into_iter()
         .map(|value| crate::State::from(tc_value::Value::from(value)))

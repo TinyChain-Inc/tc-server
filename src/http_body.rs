@@ -5,30 +5,112 @@ use std::{
 };
 
 use bytes::Bytes;
+use destream::{FromStream, IntoStream};
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
-use hyper::body::HttpBody;
+use hyper::{HeaderMap, body::HttpBody, header};
 use tc_error::{Pressure, PressureReason, TCError, TCResult};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::resources::ApplicationAdmission;
 
-pub(crate) fn json_stream<T>(value: T) -> futures::stream::BoxStream<'static, io::Result<Bytes>>
-where
-    T: for<'en> destream::en::IntoStream<'en> + Send + 'static,
-{
-    match destream_json::encode(value) {
+/// A representation of a TinyChain State exchanged over HTTP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Json,
+    Tbon,
+}
+
+impl Format {
+    pub(crate) const fn media_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Tbon => "application/tbon",
+        }
+    }
+
+    pub(crate) fn encode<T>(
+        self,
+        value: T,
+    ) -> futures::stream::BoxStream<'static, io::Result<Bytes>>
+    where
+        T: IntoStream<'static> + Send + 'static,
+    {
+        match self {
+            Self::Json => encode(destream_json::encode(value)),
+            Self::Tbon => encode(tbon::en::encode(value)),
+        }
+    }
+
+    pub(crate) fn body<T>(self, value: T) -> hyper::Body
+    where
+        T: IntoStream<'static> + Send + 'static,
+    {
+        hyper::Body::wrap_stream(self.encode(value))
+    }
+
+    pub(crate) async fn decode<T: FromStream>(
+        self,
+        context: T::Context,
+        body: &mut BoundedBody,
+    ) -> io::Result<T> {
+        match self {
+            Self::Json => destream_json::try_decode(context, body)
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+            Self::Tbon => tbon::de::try_decode(context, body)
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+        }
+    }
+}
+
+/// A supported HTTP body, including raw WASM for Library installation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentType {
+    State(Format),
+    Wasm,
+}
+
+impl ContentType {
+    /// Read the media type without parameters. An absent header defaults to JSON.
+    pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let Some(value) = headers.get(header::CONTENT_TYPE) else {
+            return Some(Self::State(Format::Json));
+        };
+
+        let media = value.to_str().ok()?.split(';').next()?.trim();
+        [
+            Self::State(Format::Json),
+            Self::State(Format::Tbon),
+            Self::Wasm,
+        ]
+        .into_iter()
+        .find(|content| media.eq_ignore_ascii_case(content.media_type()))
+    }
+
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::State(format) => format.media_type(),
+            Self::Wasm => "application/wasm",
+        }
+    }
+}
+
+impl From<ContentType> for header::HeaderValue {
+    fn from(content: ContentType) -> Self {
+        Self::from_static(content.media_type())
+    }
+}
+
+fn encode<E: std::fmt::Display + Send + 'static>(
+    stream: Result<impl Stream<Item = Result<Bytes, E>> + Send + 'static, E>,
+) -> futures::stream::BoxStream<'static, io::Result<Bytes>> {
+    match stream {
         Ok(stream) => stream
             .map(|result| result.map_err(|error| io::Error::other(error.to_string())))
             .boxed(),
         Err(error) => stream::once(async move { Err(io::Error::other(error.to_string())) }).boxed(),
     }
-}
-
-pub(crate) fn json_body<T>(value: T) -> hyper::Body
-where
-    T: for<'en> destream::en::IntoStream<'en> + Send + 'static,
-{
-    hyper::Body::wrap_stream(json_stream(value))
 }
 
 /// A pull-driven HTTP body with one finite byte bound.

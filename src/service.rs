@@ -362,7 +362,7 @@ impl crate::cluster::DirItem for Service {
 
         let (txn, _call) = cluster.enter(txn).await?;
         let service = cluster.state();
-        if hex::encode(service.hash(&txn).await?) == session.state_hash() {
+        if service.hash(&txn).await? == session.state_hash() {
             return Ok(());
         }
 
@@ -386,7 +386,7 @@ impl crate::cluster::DirItem for Service {
             }
         }
 
-        if hex::encode(service.hash(&txn).await?) != session.state_hash() {
+        if service.hash(&txn).await? != session.state_hash() {
             return Err(TCError::conflict(
                 "Service snapshot hash does not match its authenticated source",
             ));

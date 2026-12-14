@@ -75,16 +75,18 @@ distributed decisions or terminating the host.
   no semantic fallback callback. Readiness and canonical target classification belong to the kernel; adapters
   project native State into their transport representation. Unknown kernel targets return
   `NotFound`.
-- The bound request selects the application media type and size limit and
-  delegates definition and State decoding to the native codecs. HTTP and PyO3
+- Use Hyper's header names and the shared HTTP `ContentType` when interpreting
+  or emitting a body media type. Keep `Accept` negotiation with response selection.
+- The bound request selects the application body contract and size limit. HTTP
+  selects the wire codec and delegates definition and State decoding. HTTP and PyO3
   supply their bounded inputs and retain the request through projection.
-- HTTP pull-decodes application JSON directly into its canonical `(Link, Scalar)`
+- HTTP pull-decodes application definitions directly into their canonical `(Link, Scalar)`
   definition. Admission is a request-local capacity lease, never a binary body
   carrier. Only raw WASM is materialized as bytes because those bytes are the
   semantic application value; the lease remains held through installation and
   terminal response success.
-- Domain and protocol values expose `destream` codecs; HTTP and persistence
-  select JSON at their real boundaries and stream it in both directions. A
+- Domain and protocol values expose `destream` codecs. HTTP defaults to JSON
+  and negotiates TBON for peer traffic. Storage owners select and stream their codec. A
   contiguous buffer is permitted only for semantic bytes or an intrinsically
   contiguous AEAD/WASM call, and remains bounded and owner-local. Operator JSON
   configuration is not a TinyChain semantic wire type.

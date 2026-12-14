@@ -2,20 +2,7 @@ use destream::de::FromStream;
 use futures::TryStreamExt;
 use tc_error::{TCError, TCResult};
 
-pub(crate) async fn send(
-    client: &hyper::Client<hyper::client::HttpConnector, hyper::Body>,
-    request: hyper::Request<hyper::Body>,
-    deadline: crate::Deadline,
-) -> TCResult<hyper::Response<hyper::Body>> {
-    deadline
-        .run(async {
-            client
-                .request(request)
-                .await
-                .map_err(|err| TCError::bad_gateway(err.to_string()))
-        })
-        .await
-}
+use crate::{http::ContentType, http_body::BoundedBody};
 
 pub(crate) async fn decode<T>(
     response: hyper::Response<hyper::Body>,
@@ -26,26 +13,26 @@ pub(crate) async fn decode<T>(
 where
     T: FromStream,
 {
-    let mut body = success_body(response, deadline, bound).await?;
-    match deadline
-        .wait(destream_json::try_decode(context, &mut body))
-        .await
-    {
-        Err(error) => Err(error),
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(body
-            .take_failure()
-            .unwrap_or_else(|| TCError::bad_gateway(format!("invalid JSON response: {error}")))),
+    let Some(ContentType::State(format)) = ContentType::from_headers(response.headers()) else {
+        return Err(TCError::bad_gateway("unsupported response content type"));
+    };
+
+    let mut body = BoundedBody::new(response.into_body(), bound, None);
+    match deadline.wait(format.decode(context, &mut body)).await? {
+        Ok(value) => Ok(value),
+        Err(error) => Err(body.take_failure().unwrap_or_else(|| {
+            TCError::bad_gateway(format!("invalid {} response: {error}", format.media_type()))
+        })),
     }
 }
 
 pub(crate) async fn consume(
-    response: hyper::Response<hyper::Body>,
+    response: hyper::Body,
     deadline: crate::Deadline,
     bound: usize,
     require_empty: bool,
 ) -> TCResult<()> {
-    let mut body = success_body(response, deadline, bound).await?;
+    let mut body = BoundedBody::new(response, bound, None);
     let result = deadline
         .wait(async {
             while let Some(chunk) = body.try_next().await? {
@@ -65,31 +52,23 @@ pub(crate) async fn consume(
     })
 }
 
-async fn success_body(
+pub(crate) async fn check_status(
     response: hyper::Response<hyper::Body>,
     deadline: crate::Deadline,
     bound: usize,
-) -> TCResult<crate::http_body::BoundedBody> {
+) -> TCResult<hyper::Response<hyper::Body>> {
     if response.status().is_success() {
-        return Ok(crate::http_body::BoundedBody::new(
-            response.into_body(),
-            bound,
-            None,
-        ));
+        return Ok(response);
     }
 
     let status = response.status();
-    let mut body = crate::http_body::BoundedBody::new(response.into_body(), bound, None);
-    match deadline
-        .wait(destream_json::try_decode::<_, _, TCError>((), &mut body))
-        .await
-    {
-        Err(error) => Err(error),
-        Ok(Ok(error)) => Err(error),
-        Ok(Err(error)) => Err(body.take_failure().unwrap_or_else(|| {
-            TCError::bad_gateway(format!("invalid error response for HTTP {status}: {error}"))
-        })),
+    if status.is_redirection() {
+        return Err(TCError::bad_gateway(format!(
+            "unexpected HTTP redirect {status}"
+        )));
     }
+
+    Err(decode(response, (), deadline, bound).await?)
 }
 
 #[cfg(test)]

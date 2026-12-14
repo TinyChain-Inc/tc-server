@@ -1,3 +1,6 @@
+#[cfg(any(feature = "http-client", feature = "http-server"))]
+pub use crate::http_body::{ContentType, Format};
+
 #[cfg(feature = "http-server")]
 pub use hyper::{Body, Method as HttpMethod, StatusCode, header};
 #[cfg(feature = "http-server")]
@@ -17,7 +20,6 @@ mod response;
 mod server;
 
 #[cfg(feature = "http-server")]
-pub use server::HttpServer;
-
+pub(crate) use codec::native_state_response;
 #[cfg(feature = "http-server")]
-pub(crate) use codec::{native_state_response, state_response};
+pub use server::HttpServer;

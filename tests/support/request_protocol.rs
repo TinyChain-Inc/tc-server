@@ -136,7 +136,7 @@ async fn install(
             .to_string(),
         Some(State::Tuple(vec![
             Value::from(replica.endpoint.clone()).into(),
-            crate::cluster::replica_put_state(&replica, hex::encode(hash)),
+            crate::cluster::replica_put_state(&replica, hash),
         ])),
         join.clone(),
     )

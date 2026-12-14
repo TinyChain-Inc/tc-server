@@ -1,14 +1,19 @@
-use std::future::{Future, Ready, ready};
-use std::net::TcpListener;
-use std::task::{Context, Poll};
+use std::{
+    future::{Future, Ready, ready},
+    net::TcpListener,
+    task::{Context, Poll},
+};
 
 use futures::future::BoxFuture;
+use tc_error::TCError;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::Service;
 
-use super::parse::{decode_body, parse_bearer_token};
-use super::response::method_not_allowed;
-use super::{Request, Response};
+use super::{
+    Body, ContentType, Request, Response, StatusCode, header,
+    parse::{accept, decode_body, parse_bearer_token},
+    response::tc_error_response,
+};
 use crate::{Kernel, Method};
 
 pub struct HttpServer {
@@ -123,61 +128,78 @@ impl Service<Request> for KernelService {
 
         Box::pin(async move {
             let deadline = kernel.deadline();
-            let method = match to_kernel_method(&method) {
-                Some(method) => method,
-                None => return Ok(method_not_allowed()),
+            let Some(format) = accept(req.headers()) else {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::NOT_ACCEPTABLE;
+                response
+                    .headers_mut()
+                    .insert(header::VARY, header::ACCEPT.into());
+
+                return Ok(response);
             };
 
-            if path == crate::uri::HOST_HEALTH
-                || path == crate::uri::HOST_METRICS
-                || path == crate::uri::HOST_PUBLIC_KEY
-            {
-                let _request = match kernel.admit_host_request().await {
-                    Ok((_, permit, request)) => (permit, request),
-                    Err(err) => return Ok(super::response::tc_error_response(err)),
-                };
+            let result = async {
+                let method = to_kernel_method(&method)
+                    .ok_or_else(|| TCError::method_not_allowed("HTTP method", "host route"))?;
 
-                let state = match path.as_str() {
-                    crate::uri::HOST_HEALTH => kernel.health(method),
-                    crate::uri::HOST_METRICS => kernel.metrics(method),
-                    _ => {
-                        let actor = match super::host::public_key_actor(&req).await {
-                            Ok(actor) => actor,
-                            Err(response) => return Ok(*response),
-                        };
+                if path == crate::uri::HOST_HEALTH
+                    || path == crate::uri::HOST_METRICS
+                    || path == crate::uri::HOST_PUBLIC_KEY
+                {
+                    let _request = kernel.admit_projection(deadline).await?;
 
-                        kernel.public_key(method, &actor)
-                    }
-                };
+                    let result = match path.as_str() {
+                        crate::uri::HOST_HEALTH => kernel.health(method),
+                        crate::uri::HOST_METRICS => kernel.metrics(method),
+                        _ => {
+                            let actor = super::host::public_key_actor(&req).await?;
+                            kernel.public_key(method, &actor)
+                        }
+                    };
 
-                return Ok(state
-                    .map(super::state_response)
-                    .unwrap_or_else(super::response::tc_error_response));
+                    return result
+                        .map(|value| super::codec::stream_response(format.encode(value), format));
+                }
+
+                let bearer = parse_bearer_token(&req);
+                let body_is_none = hyper::body::HttpBody::size_hint(req.body()).exact() == Some(0);
+                let content = ContentType::from_headers(req.headers());
+                if !body_is_none && content.is_none() {
+                    let mut response =
+                        tc_error_response(TCError::bad_request("unsupported content type"), format);
+
+                    *response.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+                    return Ok(response);
+                }
+
+                let raw_path = uri
+                    .path_and_query()
+                    .map(|path| path.as_str())
+                    .unwrap_or(&path);
+
+                // Keep the request state on the heap: embedding it in both deadline
+                // wrappers duplicates large polling frames on ordinary worker stacks.
+                deadline
+                    .run(Box::pin(async {
+                        let request = *kernel
+                            .begin_request(method, raw_path, body_is_none, bearer)
+                            .await?;
+
+                        let (body, _admission) = decode_body(req, &request, content).await?;
+
+                        let response = request.execute_bound(body).await?;
+                        super::response::request_response(response, format).await
+                    }))
+                    .await
             }
+            .await;
 
-            let bearer = parse_bearer_token(&req);
-            let body_is_none = hyper::body::HttpBody::size_hint(req.body()).exact() == Some(0);
-            let raw_path = uri
-                .path_and_query()
-                .map(|path| path.as_str())
-                .unwrap_or(&path);
+            let mut response = result.unwrap_or_else(|err| tc_error_response(err, format));
+            response
+                .headers_mut()
+                .insert(header::VARY, header::ACCEPT.into());
 
-            // Keep the request state on the heap: embedding it in both deadline
-            // wrappers duplicates large polling frames on ordinary worker stacks.
-            let result = deadline
-                .run(Box::pin(async {
-                    let request = *kernel
-                        .begin_request(method, raw_path, body_is_none, bearer)
-                        .await?;
-
-                    let (body, _admission) = decode_body(req, &request).await?;
-
-                    let response = request.execute_bound(body).await?;
-                    super::response::request_response(response).await
-                }))
-                .await;
-
-            Ok(result.unwrap_or_else(super::response::tc_error_response))
+            Ok(response)
         })
     }
 }

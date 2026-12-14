@@ -21,7 +21,7 @@ impl From<Definition> for Scalar {
 }
 
 /// Construct the native installation value for an uploaded WASM Library.
-pub fn wasm_installation(bytes: std::sync::Arc<[u8]>) -> TCResult<crate::State> {
+pub(crate) fn wasm_installation(bytes: std::sync::Arc<[u8]>) -> TCResult<crate::State> {
     if bytes.is_empty() {
         return Err(TCError::bad_request("empty WASM Library"));
     }

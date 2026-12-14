@@ -9,7 +9,7 @@ async fn explicit_null_is_an_ordinary_request_body() {
         .await
         .expect("encode explicit null");
 
-    let decoded: Scalar = destream_json::try_decode((), body).await.unwrap();
+    let decoded: Scalar = tbon::de::try_decode((), body).await.unwrap();
     assert_eq!(decoded, Scalar::Value(tc_value::Value::None));
 }
 
@@ -24,9 +24,14 @@ async fn byte_responses_use_state_codec_and_encoded_bound() {
     .await
     .unwrap();
 
-    let state = decode_state_response(hyper::Response::new(body), &txn)
-        .await
-        .unwrap();
+    let response = |body| {
+        hyper::Response::builder()
+            .header(hyper::header::CONTENT_TYPE, Format::Tbon.media_type())
+            .body(body)
+            .unwrap()
+    };
+
+    let state = decode_state_response(response(body), &txn).await.unwrap();
 
     let value = tc_value::Value::opt_cast_from(state).unwrap();
     assert_eq!(value, tc_value::Value::from(bytes));
@@ -37,7 +42,7 @@ async fn byte_responses_use_state_codec_and_encoded_bound() {
         .await
         .unwrap();
 
-    let error = decode_state_response(hyper::Response::new(body), &txn)
+    let error = decode_state_response(response(body), &txn)
         .await
         .unwrap_err();
 
@@ -71,7 +76,7 @@ async fn bootstrap_membership_comparison_ignores_wire_order_and_rejects_duplicat
         for reply in replies {
             let (socket, _) = listener.accept().await.unwrap();
             let service = hyper::service::service_fn(move |_| {
-                let body = crate::http_body::json_body(reply.clone());
+                let body = Format::Json.body(reply.clone());
                 async move { Ok::<_, std::convert::Infallible>(hyper::Response::new(body)) }
             });
 

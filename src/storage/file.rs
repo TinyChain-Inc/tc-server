@@ -1,12 +1,10 @@
-use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::{io, path::Path, sync::Arc};
 
 use freqfs::{FileLoad, FileSave};
 use futures::StreamExt;
 use get_size::GetSize;
 use safecast::AsType;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
 use crate::literal::Definition;
@@ -126,12 +124,15 @@ impl FileSave for ApplicationBlock {
                     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
                 })?;
 
+                let mut writer = BufWriter::new(file);
                 let mut size = 0;
                 while let Some(chunk) = encoded.next().await {
                     let chunk = chunk.map_err(|error| io::Error::other(error.to_string()))?;
                     size = application_size(size, chunk.len() as u64)?;
-                    file.write_all(&chunk).await?;
+                    writer.write_all(&chunk).await?;
                 }
+
+                writer.flush().await?;
 
                 Ok(size)
             }

@@ -5,6 +5,110 @@ use crate::BoundRequest;
 
 const SERVICE_ROOT: pathlink::PathLabel = pathlink::path_label(&["service"]);
 
+#[tokio::test]
+async fn projection_admission_shares_request_capacity_and_drains() {
+    let name = "projection-admission";
+    let mut limits = crate::HostLimits::default();
+    limits.ingress.in_flight_requests = 1;
+    let kernel =
+        crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
+
+    let holder = kernel
+        .begin_request(Method::Get, "/state", true, None)
+        .await
+        .unwrap();
+
+    let expired = crate::Deadline::at(tokio::time::Instant::now());
+    assert_eq!(
+        kernel.admit_projection(expired).await.err().unwrap().code(),
+        tc_error::ErrorKind::Unavailable,
+    );
+
+    let admission = kernel.admit_projection(kernel.deadline());
+    tokio::pin!(admission);
+    assert!(futures::poll!(&mut admission).is_pending());
+    drop(holder);
+    let projection = admission.await.unwrap();
+
+    let shutdown = kernel.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    assert_eq!(
+        kernel
+            .admit_projection(kernel.deadline())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tc_error::ErrorKind::Unavailable,
+    );
+
+    drop(projection);
+    kernel.deadline().wait(shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn wasm_source_waits_for_admission_and_releases_it_on_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let name = "wasm-source-admission";
+    let mut limits = crate::HostLimits::default();
+    limits.ingress.application_body_bytes = 4;
+    limits.ingress.application_in_flight_bytes = 4;
+    let kernel =
+        crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
+
+    let read = AtomicBool::new(false);
+    let source = async {
+        read.store(true, Ordering::Relaxed);
+        Ok(Arc::<[u8]>::from([1, 2, 3]))
+    };
+
+    let request = kernel
+        .begin_request(Method::Put, "/lib", false, None)
+        .await
+        .unwrap();
+
+    let error = request.execute_wasm(5, source).await.unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::PayloadTooLarge);
+    assert!(!read.load(Ordering::Relaxed));
+
+    let resources = kernel.txn_server.resources();
+    let capacity = resources
+        .admit_application_bytes(4, kernel.deadline())
+        .await
+        .unwrap();
+
+    let request = kernel
+        .begin_request(Method::Put, "/lib", false, None)
+        .await
+        .unwrap();
+
+    let upload = request.execute_wasm(4, async {
+        read.store(true, Ordering::Relaxed);
+        Ok(Arc::<[u8]>::from([1, 2, 3]))
+    });
+
+    tokio::pin!(upload);
+    assert!(futures::poll!(&mut upload).is_pending());
+    assert!(!read.load(Ordering::Relaxed));
+    drop(capacity);
+    assert_eq!(
+        upload.await.unwrap_err().code(),
+        tc_error::ErrorKind::BadRequest
+    );
+
+    assert!(read.load(Ordering::Relaxed));
+    drop(
+        resources
+            .admit_application_bytes(4, kernel.deadline())
+            .await
+            .unwrap(),
+    );
+
+    kernel.shutdown().await;
+}
+
 impl Kernel {
     pub(crate) async fn test_txn(&self) -> crate::TxnHandle {
         self.test_bind(None, None)
@@ -206,11 +310,9 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
             .bootstrap
             .self_identity(endpoint.clone())
             .unwrap();
-        let mismatched = crate::cluster::BootstrapSession::new(
-            session.token().into(),
-            source_identity,
-            "00".repeat(32),
-        );
+
+        let mismatched =
+            crate::cluster::BootstrapSession::new(session.token().into(), source_identity, [0; 32]);
 
         let error = entry
             .synchronize(&txn, &endpoint, &mismatched)
@@ -271,10 +373,7 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
         complete(&source, write, crate::txn::TransactionOutcome::Commit).await;
         entry.synchronize(&txn, &endpoint, &session).await.unwrap();
         assert_ne!(local.hash(&txn).await.unwrap(), initial_hash);
-        assert_eq!(
-            hex::encode(local.hash(&txn).await.unwrap()),
-            session.state_hash()
-        );
+        assert_eq!(local.hash(&txn).await.unwrap(), session.state_hash());
         let value = execute(
             &target,
             Method::Get,
@@ -726,8 +825,6 @@ async fn ownerless_write_errors_do_not_select_a_decision() {
 
 #[test]
 fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers() {
-    use sha2::Digest;
-
     let path = crate::txn::test_path("service-recovery");
     let first = path.clone();
     let id = crate::test_runtime::run(move || async move {
@@ -761,9 +858,6 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
     ));
 
     let committed = std::fs::read(&wal_path).unwrap();
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&committed[32..]).unwrap()[1] == id.to_string()
-    );
 
     std::fs::remove_dir_all(path.join("workspace/txn")).unwrap();
     // The old runtime (including expiry) is gone. Reopening after TTL + clock
@@ -814,21 +908,11 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
         kernel.shutdown().await;
     });
 
-    // A valid checksum cannot make an unsupported frontier layout acceptable.
+    // A valid transaction record cannot serve as the committed frontier.
     let wal_path =
         path.join("data/service/test/native/1.0.0/.native/data/wal/committed.chain_block");
 
-    let bytes = std::fs::read(&wal_path).unwrap();
-    let mut wal: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
-    wal[1] = serde_json::Value::Null;
-    wal.as_array_mut()
-        .unwrap()
-        .push(serde_json::Value::String(id.to_string()));
-
-    let encoded = serde_json::to_vec(&wal).unwrap();
-    let mut marked = sha2::Sha256::digest(&encoded).to_vec();
-    marked.extend(encoded);
-    std::fs::write(&wal_path, &marked).unwrap();
+    std::fs::write(&wal_path, &committed).unwrap();
     let last = path.clone();
     crate::test_runtime::run(move || async move {
         assert!(
@@ -838,7 +922,7 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
         );
     });
 
-    assert_eq!(std::fs::read(&wal_path).unwrap(), marked);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), committed);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -1127,7 +1211,7 @@ mod rollback_propagation {
                     &replicas.to_string(),
                     Some(State::Tuple(vec![
                         tc_value::Value::from(replica.endpoint.clone()).into(),
-                        crate::cluster::replica_put_state(&replica, hex::encode(hash)),
+                        crate::cluster::replica_put_state(&replica, hash),
                     ])),
                     join.clone(),
                 )
@@ -1364,47 +1448,23 @@ async fn open_at_with_gateway(
     bootstrap_required: bool,
     replication: std::sync::Arc<dyn crate::replication::ClusterGateway>,
 ) -> tc_error::TCResult<Kernel> {
-    let storage = crate::HostStorage::new(&crate::HostLimits::default().storage);
-    let workspace = storage.workspace(path.join("workspace"))?;
-    let host: pathlink::Link = crate::uri::HOST_ROOT.parse().expect("host link");
-    let protocol = workspace
-        .load_or_create_protocol_authority(
-            &path.file_name().unwrap().to_str().unwrap().parse().unwrap(),
-            host,
-        )
-        .await
-        .expect("protocol authority");
-
-    let application_roots = storage
-        .application_roots(path.join("data"))
-        .await
-        .expect("test application roots");
-    let actors = crate::auth::KeyringActorResolver::default();
-    let verifier = crate::auth::RjwtTokenVerifier::new(std::sync::Arc::new(actors.clone()));
-    let bootstrap = std::sync::Arc::new(
-        crate::replication::ReplicationIssuer::new(
-            std::sync::Arc::new(protocol.clone()),
-            vec![[7; 32].into()],
-            actors.clone(),
-        )
-        .expect("test replication issuer"),
-    );
-    Kernel::new(
-        crate::HostServices {
-            application_roots,
-            replication,
-            rpc: std::sync::Arc::new(crate::gateway::LocalRpcGateway),
-            resources: crate::HostResources::new(crate::HostLimits {
+    let host_id = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
+    Kernel::open(
+        KernelOptions {
+            data_dir: &path.join("data"),
+            workspace: &path.join("workspace"),
+            host_id: &host_id,
+            limits: crate::HostLimits {
                 transaction_ttl: ttl,
                 ..Default::default()
-            })?,
-            protocol,
-            verifier: std::sync::Arc::new(verifier),
-            actors,
-            bootstrap,
+            },
+            actors: crate::auth::KeyringActorResolver::default(),
+            rpc: Arc::new(crate::gateway::LocalRpcGateway),
+            replication,
+            psk_keys: &[hex::encode([7; 32])],
             bootstrap_required,
         },
-        workspace,
+        |verifier| Arc::new(verifier),
     )
     .await
 }

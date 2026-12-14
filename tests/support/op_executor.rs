@@ -281,12 +281,9 @@ async fn nested_opdef_cannot_shadow_parent_bindings() {
         ),
         (
             "result".parse().expect("Id"),
-            Scalar::from(TCRef::Op(OpRef::Post((
-                Subject::Ref(
-                    "$_tmp1".parse().expect("IdRef"),
-                    "get".parse().expect("Path"),
-                ),
-                Map::from_iter([("i".parse().expect("Id"), Scalar::from(1_u64))]),
+            Scalar::from(TCRef::Op(OpRef::Get((
+                "$_tmp1".parse().expect("Subject"),
+                Scalar::from(1_u64),
             )))),
         ),
     ]);
@@ -318,9 +315,9 @@ async fn executes_tensor_metadata_and_matmul_refs() {
     let form = vec![
         (
             "shape".parse().expect("Id"),
-            Scalar::from(TCRef::Op(OpRef::Post((
+            Scalar::from(TCRef::Op(OpRef::Get((
                 Subject::Ref("$x".parse().expect("IdRef"), "shape".parse().expect("Path")),
-                Map::new(),
+                Scalar::default(),
             )))),
         ),
         (
@@ -335,6 +332,14 @@ async fn executes_tensor_metadata_and_matmul_refs() {
                     Scalar::from(TCRef::Id("$y".parse().expect("IdRef"))),
                 )]),
             )))),
+        ),
+        (
+            "result".parse().expect("Id"),
+            Scalar::Tuple(
+                ["$shape", "$product"]
+                    .map(|id| Scalar::from(TCRef::Id(id.parse().expect("IdRef"))))
+                    .into(),
+            ),
         ),
     ];
 
@@ -359,7 +364,17 @@ async fn executes_tensor_metadata_and_matmul_refs() {
         .await
         .expect("exec");
 
-    match result {
+    let State::Tuple(result) = result else {
+        panic!("expected shape and product")
+    };
+
+    let [shape, product]: [_; 2] = result.try_into().expect("shape and product");
+    assert_eq!(
+        Value::opt_cast_from(shape),
+        Some(Value::Tuple(vec![2_u64.into(), 2_u64.into()]))
+    );
+
+    match product {
         State::Collection(Collection::Tensor(tensor)) => {
             assert_eq!(tensor.shape(), &[2, 2]);
             assert_eq!(

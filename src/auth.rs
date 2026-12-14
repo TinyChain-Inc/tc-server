@@ -1,6 +1,9 @@
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+use futures::future::{BoxFuture, FutureExt};
 use pathlink::Link;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,8 +21,6 @@ impl Claim {
         self.link == *link && u32::from(self.mask) & u32::from(required) == u32::from(required)
     }
 }
-
-use futures::future::{BoxFuture, FutureExt};
 
 pub fn bearer_token(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
@@ -179,17 +180,6 @@ mod rjwt_token {
 
         pub fn public_key(&self, actor_id: &str) -> Option<VerifyingKey> {
             self.0.read().keys.get(actor_id).cloned()
-        }
-
-        pub(crate) fn public_key_state(&self, actor_id: &str) -> tc_error::TCResult<crate::State> {
-            use base64::Engine as _;
-
-            let key = self
-                .public_key(actor_id)
-                .ok_or_else(|| tc_error::TCError::not_found(actor_id))?;
-            Ok(crate::State::from(tc_value::Value::from(
-                base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-            )))
         }
     }
 

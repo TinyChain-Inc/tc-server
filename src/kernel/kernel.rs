@@ -1,18 +1,34 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
+use base64::Engine as _;
 use pathlink::{Link, PathSegment};
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::{Handler, Scalar, ScalarRoutes, Transact, TxnId};
+use tc_ir::{Handler, Id, Map, Scalar, ScalarRoutes, Transact, TxnId};
+use tc_value::Value;
 
-use super::Method;
-use super::types::KernelTarget;
+use crate::auth::{RjwtTokenVerifier, TokenVerifier};
 use crate::txn::TxnServer;
+use super::{Method, types::KernelTarget};
 
 type Root<T> = crate::cluster::Cluster<crate::cluster::Dir<T>>;
 
 #[path = "resolver.rs"]
 mod resolver;
+
+/// Inputs for opening the host's storage and constructing its native services.
+pub struct KernelOptions<'a> {
+    pub data_dir: &'a Path,
+    pub workspace: &'a Path,
+    pub host_id: &'a Id,
+    pub limits: crate::HostLimits,
+    pub actors: crate::auth::KeyringActorResolver,
+    pub rpc: Arc<dyn crate::gateway::RpcGateway>,
+    pub replication: Arc<dyn crate::replication::ClusterGateway>,
+    pub psk_keys: &'a [String],
+    /// Require a successful seed bootstrap before reporting readiness.
+    pub bootstrap_required: bool,
+}
 
 pub struct HostServices {
     pub application_roots: crate::storage::ApplicationRoots,
@@ -20,7 +36,7 @@ pub struct HostServices {
     pub rpc: Arc<dyn crate::gateway::RpcGateway>,
     pub resources: crate::HostResources,
     pub protocol: crate::ProtocolAuthority,
-    pub verifier: Arc<dyn crate::auth::TokenVerifier>,
+    pub verifier: Arc<dyn TokenVerifier>,
     pub actors: crate::auth::KeyringActorResolver,
     pub bootstrap: Arc<crate::replication::ReplicationIssuer>,
     pub bootstrap_required: bool,
@@ -262,14 +278,6 @@ impl KernelInner {
         .map_err(|error| txn.storage_error(error))
     }
 
-    fn metrics(&self) -> crate::State {
-        self.resources.state()
-    }
-
-    fn public_key(&self, actor_id: &str) -> TCResult<crate::State> {
-        self.actors.public_key_state(actor_id)
-    }
-
     pub(crate) async fn resolve_class(
         &self,
         txn: &crate::TxnHandle,
@@ -312,6 +320,80 @@ pub struct Kernel {
 }
 
 impl Kernel {
+    /// Open the native host once for either a network listener or an embedder.
+    pub async fn open(
+        options: KernelOptions<'_>,
+        configure_verifier: impl FnOnce(RjwtTokenVerifier) -> Arc<dyn TokenVerifier>,
+    ) -> TCResult<Self> {
+        let keys = crate::replication::parse_psk_keys(options.psk_keys)?;
+        let resources = crate::HostResources::new(options.limits)?;
+
+        let storage = crate::HostStorage::new(&resources.limits().storage);
+        let workspace = storage.workspace(options.workspace)?;
+        let application_roots = storage.application_roots(options.data_dir).await?;
+        let protocol = workspace
+            .load_or_create_protocol_authority(options.host_id, crate::uri::HOST_ROOT.parse()?)
+            .await?;
+
+        let bootstrap = Arc::new(crate::replication::ReplicationIssuer::new(
+            Arc::new(protocol.clone()),
+            keys,
+            options.actors.clone(),
+        )?);
+
+        let verifier = RjwtTokenVerifier::new(Arc::new(options.actors.clone()));
+        let services = HostServices {
+            application_roots,
+            replication: options.replication,
+            rpc: options.rpc,
+            resources,
+            protocol,
+            verifier: configure_verifier(verifier),
+            actors: options.actors,
+            bootstrap,
+            bootstrap_required: options.bootstrap_required,
+        };
+
+        Self::new(services, workspace).await
+    }
+
+    /// Recover a host from prepared services and start transaction expiry.
+    pub async fn new(services: HostServices, workspace: crate::Workspace) -> TCResult<Self> {
+        let bootstrap_ready = !services.bootstrap_required;
+        let txn = crate::txn::TxnConfig::new(
+            services.protocol.clone(),
+            workspace,
+            services.resources.clone(),
+        );
+
+        let txn_server = crate::txn::TxnServer::load(txn, services.verifier.clone()).await?;
+        let bootstrap_txn = txn_server.allocate_bootstrap().await?;
+        let inner = std::sync::Arc::new(KernelInner::load(bootstrap_txn, services).await?);
+        let kernel = Self {
+            txn_server,
+            drain: std::sync::Arc::new(super::drain::Drain::new()),
+            inner,
+            bootstrap_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                bootstrap_ready,
+            )),
+        };
+
+        for service in kernel.inner.services.state().items(bootstrap_txn).await? {
+            Box::pin(service.recover(&kernel.txn_server, &kernel.inner)).await?;
+        }
+        kernel.txn_server.finish_recovery().await?;
+
+        let finalizer = std::sync::Arc::clone(&kernel.inner);
+        kernel
+            .txn_server
+            .start_expiry(&tokio::runtime::Handle::current(), move |cutoff| {
+                let finalizer = std::sync::Arc::clone(&finalizer);
+                async move { finalizer.finalize(&cutoff).await }
+            });
+
+        Ok(kernel)
+    }
+
     /// Permanently withdraw readiness and reject new request admission.
     pub fn begin_shutdown(&self) {
         self.drain.begin(|| self.deadline());
@@ -413,11 +495,11 @@ impl Kernel {
         txn: &crate::TxnHandle,
         target: &pathlink::Link,
         replica: &crate::replication::Replica,
-        state_hash: &str,
+        state_hash: [u8; 32],
     ) -> TCResult<()> {
         let body = crate::State::from(vec![
             crate::State::from(tc_value::Value::from(replica.endpoint.clone())),
-            crate::cluster::replica_put_state(replica, state_hash.to_string()),
+            crate::cluster::replica_put_state(replica, state_hash),
         ]);
 
         self.inner
@@ -432,7 +514,7 @@ impl Kernel {
         &self,
         target: &pathlink::Link,
         replicas: &[crate::replication::Replica],
-        state_hash: &str,
+        state_hash: [u8; 32],
     ) -> TCResult<()> {
         let request = self
             .begin_request(Method::Put, &target.to_string(), false, None)
@@ -531,39 +613,6 @@ impl Kernel {
         Ok(())
     }
 
-    pub async fn new(services: HostServices, workspace: crate::Workspace) -> TCResult<Self> {
-        let bootstrap_ready = !services.bootstrap_required;
-        let txn = crate::txn::TxnConfig::new(
-            services.protocol.clone(),
-            workspace,
-            services.resources.clone(),
-        );
-        let txn_server = crate::txn::TxnServer::load(txn, services.verifier.clone()).await?;
-        let bootstrap_txn = txn_server.allocate_bootstrap().await?;
-        let inner = std::sync::Arc::new(KernelInner::load(bootstrap_txn, services).await?);
-        let kernel = Self {
-            txn_server,
-            drain: std::sync::Arc::new(super::drain::Drain::new()),
-            inner,
-            bootstrap_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                bootstrap_ready,
-            )),
-        };
-
-        let finalizer = std::sync::Arc::clone(&kernel.inner);
-        for service in kernel.inner.services.state().items(bootstrap_txn).await? {
-            Box::pin(service.recover(&kernel.txn_server, &kernel.inner)).await?;
-        }
-        kernel.txn_server.finish_recovery().await?;
-        kernel
-            .txn_server
-            .start_expiry(&tokio::runtime::Handle::current(), move |cutoff| {
-                let finalizer = std::sync::Arc::clone(&finalizer);
-                async move { finalizer.finalize(&cutoff).await }
-            });
-        Ok(kernel)
-    }
-
     pub(super) async fn execute(
         &self,
         target: KernelTarget,
@@ -613,18 +662,15 @@ impl Kernel {
         self.txn_server.resources().deadline()
     }
 
-    #[cfg(feature = "http-server")]
-    pub(crate) async fn admit_host_request(
+    /// Hold request capacity and shutdown ownership for a host-only read or retained view.
+    pub async fn admit_projection(
         &self,
-    ) -> TCResult<(
-        crate::Deadline,
-        crate::resources::CapacityPermit,
-        tokio_util::task::task_tracker::TaskTrackerToken,
-    )> {
-        let deadline = self.deadline();
+        deadline: crate::Deadline,
+    ) -> TCResult<impl Send + Sync + 'static + use<>> {
         let request = self.drain.admit()?;
         let permit = self.txn_server.resources().admit_request(deadline).await?;
-        Ok((deadline, permit, request))
+        deadline.check()?;
+        Ok((permit, request))
     }
 
     #[cfg(feature = "http-server")]
@@ -640,44 +686,51 @@ impl Kernel {
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn health(&self, method: Method) -> TCResult<crate::State> {
+    pub fn health(&self, method: Method) -> TCResult<Scalar> {
         if method != Method::Get {
             return Err(TCError::method_not_allowed(method, crate::uri::HOST_HEALTH));
         }
+
         if !self.is_ready() {
             return Err(TCError::new(
                 tc_error::ErrorKind::Unavailable,
                 "host is not ready",
             ));
         }
-        use tc_ir::{Id, Map};
 
-        Ok(crate::State::from(Map::from_iter([
+        Ok(Scalar::Map(Map::from_iter([
             (
                 "status".parse::<Id>().expect("health field"),
-                crate::State::from(tc_value::Value::from("ok")),
+                Value::from("ok").into(),
             ),
             (
                 "resources".parse::<Id>().expect("health field"),
-                self.inner.metrics(),
+                self.inner.resources.metrics(),
             ),
         ])))
     }
 
-    pub fn metrics(&self, method: Method) -> TCResult<crate::State> {
+    pub fn metrics(&self, method: Method) -> TCResult<Scalar> {
         (method == Method::Get)
-            .then(|| self.inner.metrics())
+            .then(|| self.inner.resources.metrics())
             .ok_or_else(|| TCError::method_not_allowed(method, crate::uri::HOST_METRICS))
     }
 
-    pub fn public_key(&self, method: Method, actor_id: &str) -> TCResult<crate::State> {
+    pub fn public_key(&self, method: Method, actor_id: &str) -> TCResult<Scalar> {
         if method != Method::Get {
             return Err(TCError::method_not_allowed(
                 method,
                 crate::uri::HOST_PUBLIC_KEY,
             ));
         }
-        self.inner.public_key(actor_id)
+
+        let key = self
+            .inner
+            .actors
+            .public_key(actor_id)
+            .ok_or_else(|| TCError::not_found(actor_id))?;
+
+        Ok(Value::from(base64::engine::general_purpose::STANDARD.encode(key.to_bytes())).into())
     }
 
     /// Admit and bind a request before application body decoding.

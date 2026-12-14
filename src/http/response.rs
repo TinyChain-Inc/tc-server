@@ -1,15 +1,7 @@
 use hyper::StatusCode;
 use tc_error::{ErrorKind, TCError};
 
-use super::{Body, Response};
-
-pub(crate) fn method_not_allowed() -> Response {
-    tc_error_response(TCError::method_not_allowed("HTTP method", "host route"))
-}
-
-pub(crate) fn bad_request_response(msg: &str) -> Response {
-    tc_error_response(TCError::bad_request(msg))
-}
+use super::{Body, ContentType, Format, Response};
 
 pub(crate) fn no_content() -> Response {
     hyper::Response::builder()
@@ -18,7 +10,7 @@ pub(crate) fn no_content() -> Response {
         .expect("no content response")
 }
 
-pub(crate) fn tc_error_response(err: TCError) -> Response {
+pub(super) fn tc_error_response(err: TCError, format: Format) -> Response {
     let status = match err.code() {
         ErrorKind::BadGateway => StatusCode::BAD_GATEWAY,
         ErrorKind::BadRequest => StatusCode::BAD_REQUEST,
@@ -37,7 +29,8 @@ pub(crate) fn tc_error_response(err: TCError) -> Response {
 
     let mut response = hyper::Response::builder()
         .status(status)
-        .header(hyper::header::CONTENT_TYPE, "application/json");
+        .header(hyper::header::CONTENT_TYPE, ContentType::State(format));
+
     if let Some(retry_after_ms) = err
         .pressure()
         .and_then(|pressure| pressure.retry_after_ms())
@@ -45,17 +38,17 @@ pub(crate) fn tc_error_response(err: TCError) -> Response {
         let seconds = retry_after_ms.div_ceil(1000).max(1);
         response = response.header(hyper::header::RETRY_AFTER, seconds.to_string());
     }
-    response
-        .body(crate::http_body::json_body(err))
-        .expect("tc error response")
+
+    response.body(format.body(err)).expect("tc error response")
 }
 
 /// Project ordinary values; completed requests have no response body.
 pub(crate) async fn request_response(
     response: Option<(crate::State, crate::BoundRequest)>,
+    format: Format,
 ) -> tc_error::TCResult<Response> {
     match response {
-        Some((state, request)) => super::native_state_response(state, request).await,
+        Some((state, request)) => super::native_state_response(state, request, format).await,
         None => Ok(no_content()),
     }
 }

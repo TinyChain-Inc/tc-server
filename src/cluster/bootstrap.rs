@@ -11,14 +11,14 @@ use super::{Cluster, Dir, DirItem, replica_put_state};
 pub(crate) struct BootstrapSession {
     token: String,
     replica: crate::replication::Replica,
-    state_hash: String,
+    state_hash: [u8; 32],
 }
 
 impl BootstrapSession {
     pub(crate) fn new(
         token: String,
         replica: crate::replication::Replica,
-        state_hash: String,
+        state_hash: [u8; 32],
     ) -> Self {
         Self {
             token,
@@ -35,8 +35,8 @@ impl BootstrapSession {
         &self.replica
     }
 
-    pub(crate) fn state_hash(&self) -> &str {
-        &self.state_hash
+    pub(crate) fn state_hash(&self) -> [u8; 32] {
+        self.state_hash
     }
 }
 
@@ -214,7 +214,7 @@ impl<T: DirItem> Cluster<Dir<T>> {
                     &txn,
                     &replicas,
                     Scalar::from(tc_value::Value::from(identity.endpoint.clone())),
-                    replica_put_state(identity, session.state_hash().to_string()),
+                    replica_put_state(identity, session.state_hash()),
                 )
                 .await?;
         }

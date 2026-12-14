@@ -18,6 +18,16 @@ pub use self::membership::Replica;
 
 pub(crate) const FANOUT_CONCURRENCY: usize = 8;
 
+pub(crate) fn parse_state_hash(value: &str) -> Option<[u8; 32]> {
+    let mut hash = [0; 32];
+    if value.len() != 2 * hash.len() || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+
+    hex::decode_to_slice(value, &mut hash).ok()?;
+    Some(hash)
+}
+
 pub fn normalize_peer(peer: &str) -> TCResult<String> {
     let value = if peer.contains("://") {
         peer.to_string()

@@ -10,6 +10,33 @@ use tokio::sync::Notify;
 use super::*;
 use crate::txn::TransactionOutcome;
 
+#[test]
+fn replica_put_requires_a_canonical_digest() {
+    let replica = crate::replication::Replica {
+        endpoint: "http://localhost".into(),
+        host: "/host".into(),
+        actor_id: "replica".into(),
+        algorithm: rjwt::AlgKind::Falcon512,
+        public_key_b64: "key".into(),
+    };
+
+    let digest = [0xab; 32];
+    let crate::State::Tuple(mut fields) = replica_put_state(&replica, digest) else {
+        panic!("expected replica fields");
+    };
+
+    assert_eq!(
+        replica_value(crate::State::Tuple(fields.clone()))
+            .unwrap()
+            .4,
+        digest
+    );
+
+    fields[4] = tc_value::Value::from("AB".repeat(32)).into();
+    let error = replica_value(crate::State::Tuple(fields)).unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+}
+
 #[derive(Clone)]
 struct Application {
     block: bool,
@@ -221,9 +248,13 @@ fn local_integrity_failures_terminate_before_reuse() {
                         .unwrap();
 
                     let state = crate::State::from(tc_collection::Collection::Tensor(tensor));
-                    let response = crate::http::native_state_response(state, *request)
-                        .await
-                        .unwrap();
+                    let response = crate::http::native_state_response(
+                        state,
+                        *request,
+                        crate::http_body::Format::Json,
+                    )
+                    .await
+                    .unwrap();
 
                     hyper::body::to_bytes(response.into_body()).await.unwrap();
                     panic!("HTTP corruption was returned without host termination");

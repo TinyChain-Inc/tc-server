@@ -88,7 +88,7 @@ async fn psk_rotation_accepts_overlap_and_rejects_a_retired_key() {
             ))
         );
 
-        assert_eq!(session.state_hash(), hex::encode(hash));
+        assert_eq!(session.state_hash(), hash);
         assert!(!claims.locked);
         assert_eq!(claims.decision, None);
     }
@@ -110,4 +110,29 @@ async fn psk_rotation_accepts_overlap_and_rejects_a_retired_key() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_noncanonical_state_hash_before_registering_identity() {
+    let key = Key::<Aes256GcmSiv>::from([7; 32]);
+    let client = issuer("client", vec![key]);
+    for hash in ["ab".repeat(31), "AB".repeat(32), "xy".repeat(32)] {
+        let message = encode_message(&(
+            "token",
+            "https://seed.example",
+            "seed",
+            rjwt::AlgKind::Falcon512.name(),
+            "invalid public key",
+            hash,
+        ))
+        .await
+        .unwrap();
+
+        let (nonce, ciphertext) = encrypt_with_key(&message, &key).unwrap();
+        let response = client
+            .open_response("http://127.0.0.1:8701".into(), &nonce, &ciphertext)
+            .await;
+
+        assert!(matches!(response, Err(error) if error.code() == tc_error::ErrorKind::BadGateway));
+    }
 }

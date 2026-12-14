@@ -1,6 +1,5 @@
-use bytes::Bytes;
-use destream::FromStream;
-use futures::{FutureExt, Stream};
+use futures::FutureExt;
+use get_size::GetSize;
 use tc_error::{TCError, TCResult};
 use tc_ir::Method;
 
@@ -8,27 +7,8 @@ use crate::State;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BodyContract {
-    Definition(usize),
-    Wasm(usize),
+    Installation(usize),
     Native(usize),
-}
-
-struct JsonBody(State);
-
-impl FromStream for JsonBody {
-    type Context = Option<crate::TxnHandle>;
-
-    async fn from_stream<D: destream::de::Decoder>(
-        txn: Self::Context,
-        decoder: &mut D,
-    ) -> Result<Self, D::Error> {
-        match txn {
-            Some(txn) => State::from_stream(txn, decoder).await.map(Self),
-            None => crate::Definition::from_stream((), decoder)
-                .await
-                .map(|definition| Self(definition.into())),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -80,8 +60,18 @@ impl BoundRequest {
     }
 
     /// Retain native input ownership through execution and any derived result.
-    pub fn retain_source(&mut self, source: &crate::TxnHandle) -> tc_error::TCResult<()> {
-        self.txn.retain_source(source)
+    pub async fn retain_input(
+        &mut self,
+        source: &crate::TxnHandle,
+        state: &State,
+    ) -> TCResult<State> {
+        let mut txn = self.txn.clone();
+        txn.retain_source(source)?;
+        let state = txn.deadline().run(state.retain_read(source, &txn)).await?;
+        txn.deadline().check()?;
+        txn.check_active()?;
+        self.txn = txn;
+        Ok(state)
     }
 
     pub fn deadline(&self) -> crate::Deadline {
@@ -105,61 +95,65 @@ impl BoundRequest {
         }
     }
 
-    /// Select the wire representation and byte limit for an admitted request.
-    pub fn body_contract(&self, content_type: Option<&str>) -> TCResult<BodyContract> {
-        match (self.application_body_limit(), content_type) {
-            (None, _) => Ok(BodyContract::Native(self.native_body_limit())),
-            (Some(limit), None | Some("application/json")) => Ok(BodyContract::Definition(limit)),
-            (Some(limit), Some("application/wasm")) => Ok(BodyContract::Wasm(limit)),
-            (Some(_), Some(_)) => Err(TCError::bad_request("unsupported application content type")),
+    /// Select the body contract and byte limit for an admitted request.
+    pub fn body_contract(&self) -> BodyContract {
+        match self.application_body_limit() {
+            None => BodyContract::Native(self.txn.request_body_limit()),
+            Some(limit) => BodyContract::Installation(limit),
         }
-    }
-
-    fn json_context(&self) -> Option<crate::TxnHandle> {
-        self.application_body_limit()
-            .is_none()
-            .then(|| self.txn.clone())
-    }
-
-    /// Decode one complete JSON body from a transport-bounded stream.
-    pub async fn decode_json<S, E>(&self, source: S) -> TCResult<State>
-    where
-        S: Stream<Item = Result<Bytes, E>> + Send + Unpin,
-        E: std::fmt::Display,
-    {
-        destream_json::try_decode::<_, _, JsonBody>(self.json_context(), source)
-            .await
-            .map(|body| body.0)
-            .map_err(|error| TCError::bad_request(error.to_string()))
-    }
-
-    /// Decode one body from a bounded foreign-object decoder.
-    pub async fn decode_object<D: destream::de::Decoder>(
-        &self,
-        decoder: &mut D,
-    ) -> TCResult<State> {
-        JsonBody::from_stream(self.json_context(), decoder)
-            .await
-            .map(|body| body.0)
-            .map_err(|error| TCError::bad_request(error.to_string()))
     }
 
     pub(crate) fn application_admission(&self) -> crate::resources::ApplicationAdmission {
         self.txn.application_admission()
     }
 
-    pub fn native_body_limit(&self) -> usize {
-        self.txn.request_body_limit()
+    /// Execute an application installation supplied as a native definition.
+    pub async fn execute_definition(self, definition: crate::Definition) -> TCResult<()> {
+        let crate::Definition(identity, form) = &definition;
+        let bytes = identity.get_size().saturating_add(form.get_size());
+        let _admitted = self.admit_native_application(bytes).await?;
+        self.deadline().check()?;
+        self.execute_bound(Some(definition.into()))
+            .await
+            .map(|_| ())
     }
 
-    pub fn admit_application_memory(
+    /// Admit the declared WASM size before polling the source.
+    pub async fn execute_wasm(
+        self,
+        len: usize,
+        source: impl Future<Output = TCResult<std::sync::Arc<[u8]>>> + Send,
+    ) -> TCResult<()> {
+        let _admitted = self.admit_native_application(len).await?;
+        let bytes = self.deadline().run(source).await?;
+        if bytes.len() != len {
+            return Err(TCError::bad_request("WASM size changed after admission"));
+        }
+
+        let body = crate::wasm_installation(bytes)?;
+        self.execute_bound(Some(body)).await.map(|_| ())
+    }
+
+    async fn admit_native_application(
         &self,
         bytes: usize,
-    ) -> impl std::future::Future<Output = tc_error::TCResult<tokio::sync::OwnedSemaphorePermit>>
-    + Send
-    + 'static {
-        let admission = self.application_admission();
-        async move { admission.acquire(bytes).await }
+    ) -> TCResult<tokio::sync::OwnedSemaphorePermit> {
+        let limit = self
+            .application_body_limit()
+            .ok_or_else(|| TCError::bad_request("expected an application installation"))?;
+
+        if bytes > limit {
+            return Err(TCError::payload_too_large(
+                "native request body exceeds its bound",
+                tc_error::Pressure::new(
+                    "/host/resource/request/body",
+                    tc_error::PressureReason::QuotaExceeded,
+                ),
+            ));
+        }
+
+        self.deadline().check()?;
+        self.application_admission().acquire(bytes).await
     }
 
     async fn execute_result(
@@ -272,15 +266,6 @@ impl BoundRequest {
     ) -> tc_error::TCResult<Option<(State, Self)>> {
         let application = self.application_body_limit().is_some();
         let (state, request) = self.execute_result(body).await?;
-        let Some(state) = state else {
-            // The selected resource already executed this transaction decision.
-            return Ok(None);
-        };
-
-        if application {
-            Ok(None)
-        } else {
-            Ok(Some((state, request)))
-        }
+        Ok(state.filter(|_| !application).map(|state| (state, request)))
     }
 }

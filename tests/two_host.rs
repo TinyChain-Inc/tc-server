@@ -34,6 +34,8 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
         let mut joining = prepare("service-join").await;
         seed.limits.execution.outbound_requests = 1;
         joining.limits.execution.outbound_requests = 1;
+        // Let owner cleanup use the rollback grace interval after work expires.
+        seed.limits.execution.request_deadline = Duration::from_secs(6);
         let late_rollback = Arc::new(LateRollback::default());
         seed.replication = Some(late_rollback.clone());
         let installer = Actor::new("service-installer".into(), rjwt::AlgKind::Falcon512).unwrap();
@@ -101,16 +103,19 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
             service_fixture::tensor_definition(),
         )]);
 
-        let encoded = destream_json::encode(definition)
-            .unwrap()
-            .try_fold(Vec::new(), |mut bytes, chunk| async move {
-                bytes.extend_from_slice(&chunk);
-                Ok(bytes)
-            })
-            .await
-            .unwrap();
+        let encoded = Body::wrap_stream(tbon::en::encode(definition).unwrap());
+        assert_success(
+            put_with_type(
+                seed_addr,
+                "service",
+                &tensor_bearer,
+                "application/tbon",
+                encoded,
+            )
+            .await,
+        )
+        .await;
 
-        assert_success(put(seed_addr, "service", &tensor_bearer, encoded).await).await;
         for member in ["dense", "sparse"] {
             assert_success(
                 put(

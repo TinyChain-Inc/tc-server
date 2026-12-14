@@ -1,11 +1,7 @@
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use pathlink::Link;
-use tinychain::auth::{KeyringActorResolver, RjwtTokenVerifier};
-use tinychain::http::HttpServer;
-use tinychain::replication::{ReplicationIssuer, parse_psk_keys};
+use futures::FutureExt;
+use tinychain::{auth::KeyringActorResolver, http::HttpServer};
 
 mod config;
 mod discovery;
@@ -61,24 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let trusted_installers = load_trusted_installers(&config)?;
     let installer_policy = TrustedInstallerPolicy::from_installers(&trusted_installers)?;
 
-    let storage = tinychain::storage::HostStorage::new(&limits.storage);
-    let workspace = storage.workspace(&config.workspace)?;
-    let application_roots = storage.application_roots(&config.data_dir).await?;
-
-    let host = Link::from_str("/host")?;
-
     let keyring =
         bootstrap_trusted_installers(KeyringActorResolver::default(), &trusted_installers)?;
-    let keys = parse_psk_keys(&config.psk_keys)?;
-    let protocol_authority = workspace
-        .load_or_create_protocol_authority(&config.host_id, host)
-        .await?;
-
-    let issuer = Arc::new(ReplicationIssuer::new(
-        Arc::new(protocol_authority.clone()),
-        keys.clone(),
-        keyring.clone(),
-    )?);
 
     let mut peers = config.peers.clone();
 
@@ -107,25 +87,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| tinychain::replication::normalize_peer(&peer))
         .collect::<tc_error::TCResult<_>>()?;
 
-    let gateway = tinychain::HttpGateway::new();
-
-    let verifier = TrustedInstallerTokenVerifier::new(
-        RjwtTokenVerifier::new(Arc::new(keyring.clone())),
-        installer_policy,
-    );
-
-    let resources = tinychain::HostResources::new(limits)?;
-    let services = tinychain::HostServices {
-        application_roots,
-        replication: Arc::new(gateway.clone()),
-        rpc: Arc::new(gateway),
-        resources,
-        protocol: protocol_authority,
-        verifier: Arc::new(verifier),
-        actors: keyring,
-        bootstrap: issuer,
-        bootstrap_required: !peers.is_empty(),
-    };
     let listener = std::net::TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let bound = listener.local_addr()?;
@@ -139,7 +100,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?)
     };
 
-    let kernel = tinychain::Kernel::new(services, workspace).await?;
+    let gateway = Arc::new(tinychain::HttpGateway::new());
+    let kernel = tinychain::Kernel::open(
+        tinychain::KernelOptions {
+            data_dir: &config.data_dir,
+            workspace: &config.workspace,
+            host_id: &config.host_id,
+            limits,
+            actors: keyring,
+            rpc: gateway.clone(),
+            replication: gateway,
+            psk_keys: &config.psk_keys,
+            bootstrap_required: !peers.is_empty(),
+        },
+        |verifier| {
+            Arc::new(TrustedInstallerTokenVerifier::new(
+                verifier,
+                installer_policy,
+            ))
+        },
+    )
+    .await?;
+
     if let Some(self_endpoint) = self_endpoint {
         let bootstrap = kernel.clone();
         let stopping = stop_bootstrap.clone();
@@ -164,7 +146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !attempted.insert(seed.clone()) {
                         continue;
                     }
-                    match bootstrap.bootstrap_seed(&seed, self_endpoint.clone()).await {
+
+                    // Keep recursive discovery and recovery futures out of the scheduler frame.
+                    match bootstrap
+                        .bootstrap_seed(&seed, self_endpoint.clone())
+                        .boxed()
+                        .await
+                    {
                         Ok(discovered) => {
                             succeeded = true;
                             pending.extend(

@@ -7,11 +7,13 @@ use tc_ir::TxnId;
 #[cfg(feature = "http-client")]
 use umask::USER_EXEC;
 
-use super::Replica;
-use super::crypto::{decrypt, encrypt_with_key};
 #[cfg(feature = "http-client")]
 use crate::Claim;
 use crate::auth::{Actor, KeyringActorResolver};
+use super::{
+    Replica,
+    crypto::{decrypt, encrypt_with_key},
+};
 
 const MAX_BOOTSTRAP_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -236,6 +238,10 @@ impl ReplicationIssuer {
             String,
             String,
         ) = decode_message(response, "bootstrap response").await?;
+
+        let state_hash = super::parse_state_hash(&state_hash)
+            .ok_or_else(|| TCError::bad_gateway("invalid bootstrap state hash"))?;
+
         let replica = Replica {
             endpoint,
             host,
