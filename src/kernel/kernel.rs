@@ -7,8 +7,10 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{Handler, Id, Map, Scalar, ScalarRoutes, Transact, TxnId};
 use tc_value::Value;
 
-use crate::auth::{RjwtTokenVerifier, TokenVerifier};
-use crate::txn::TxnServer;
+use crate::{
+    auth::{RjwtTokenVerifier, TokenVerifier},
+    txn::TxnServer,
+};
 use super::{Method, types::KernelTarget};
 
 type Root<T> = crate::cluster::Cluster<crate::cluster::Dir<T>>;
@@ -663,14 +665,14 @@ impl Kernel {
     }
 
     /// Hold request capacity and shutdown ownership for a host-only read or retained view.
-    pub async fn admit_projection(
+    pub(crate) async fn admit_projection(
         &self,
         deadline: crate::Deadline,
-    ) -> TCResult<impl Send + Sync + 'static + use<>> {
+    ) -> TCResult<super::ResponsePermit> {
         let request = self.drain.admit()?;
         let permit = self.txn_server.resources().admit_request(deadline).await?;
         deadline.check()?;
-        Ok((permit, request))
+        Ok(super::ResponsePermit::new(deadline, permit, request))
     }
 
     #[cfg(feature = "http-server")]
@@ -744,7 +746,18 @@ impl Kernel {
         body_is_none: bool,
         bearer: Option<String>,
     ) -> TCResult<Box<super::BoundRequest>> {
-        let deadline = self.deadline();
+        self.begin_request_at(self.deadline(), method, raw_path, body_is_none, bearer)
+            .await
+    }
+
+    pub(crate) async fn begin_request_at(
+        &self,
+        deadline: crate::Deadline,
+        method: Method,
+        raw_path: &str,
+        body_is_none: bool,
+        bearer: Option<String>,
+    ) -> TCResult<Box<super::BoundRequest>> {
         let request = self.drain.admit()?;
         let (path, txn_id) = crate::txn::wire::split_path_and_txn_id(raw_path)?;
         let link: pathlink::Link = path

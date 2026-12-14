@@ -213,7 +213,7 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
             let (forwarded, release) = tokio::time::timeout(Duration::from_secs(3), async {
                 tokio::select! {
                     paused = paused.recv() => paused.unwrap(),
-                    result = &mut write => panic!("write returned before its fanout: {:?}", result.map(|response| response.map(|(state, _)| state))),
+                    result = &mut write => panic!("write returned before its fanout: {:?}", result.map(|response| response.is_some())),
                 }
             })
             .await
@@ -585,10 +585,7 @@ fn get_allows_pure_post_but_rejects_its_nested_write() {
                 assert_eq!(error.code(), ErrorKind::Unauthorized);
                 assert!(error.message().contains("GET execution cannot mutate"));
             } else {
-                assert_eq!(
-                    Value::opt_cast_from(result.unwrap().unwrap().0).unwrap(),
-                    Value::from(7_u64)
-                );
+                assert_scalar(&result.unwrap().unwrap(), Scalar::from(7_u64)).await;
             }
 
             assert!(
@@ -617,8 +614,19 @@ fn get_allows_pure_post_but_rejects_its_nested_write() {
             .unwrap();
 
         assert!(txn.is_locked());
-        assert_eq!(Value::opt_cast_from(result.0).unwrap(), Value::from(7_u64));
-        drop(result.1);
+        assert_scalar(&result, Scalar::from(7_u64)).await;
+        drop(result);
         kernel.shutdown().await;
     });
+}
+
+async fn assert_scalar(response: &crate::BoundResponse, expected: Scalar) {
+    response
+        .project::<_, ()>(|node| {
+            assert_eq!(node.scalar(), Some(&expected));
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap()
 }

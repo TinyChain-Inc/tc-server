@@ -195,19 +195,20 @@ async fn expired_response_rejects_ready_chunks_and_releases_request() {
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
     let target = tc_value::ValueType::None.path().to_string();
+    let deadline = Deadline::after(Duration::from_millis(150));
     let request = kernel
-        .begin_request(crate::Method::Get, &target, true, None)
+        .begin_request_at(deadline, crate::Method::Get, &target, true, None)
         .await
         .unwrap();
 
-    let deadline = request.deadline();
+    assert_eq!(request.deadline().instant(), deadline.instant());
     let state = crate::State::Tuple(
         (0_u64..256)
             .map(|value| crate::State::from(tc_value::Value::from(value)))
             .collect(),
     );
 
-    let mut response = super::native_state_response(state, *request, Format::Tbon)
+    let mut response = super::native_state_response(request.into_response(state), Format::Tbon)
         .await
         .unwrap();
 
@@ -258,8 +259,10 @@ async fn response_delivers_a_ready_row_before_stall_and_releases_the_source() {
             }));
 
         let mut response = super::stream_response(
-            super::request_stream(source.boxed(), *request),
+            source.boxed(),
             Format::Json,
+            request.deadline(),
+            move || request.txn().check_active(),
         );
 
         let row = tokio::time::timeout(Duration::from_secs(1), async {

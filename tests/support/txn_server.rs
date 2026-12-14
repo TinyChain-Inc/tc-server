@@ -673,7 +673,7 @@ async fn shutdown_joins_active_finalization_after_cancelled_waiter() {
 }
 
 #[tokio::test]
-async fn expiry_waits_for_flat_capabilities_and_closes_binding() {
+async fn expiry_waits_for_clones_and_closes_binding() {
     let kernel = super::super::test_kernel("retained-expiry").await;
     let server = kernel.test_txn_server();
     let first = kernel.test_txn().await;
@@ -685,14 +685,8 @@ async fn expiry_waits_for_flat_capabilities_and_closes_binding() {
     .with_trace([1; 32]);
 
     let first_clone = first.clone();
-    let mut derived = kernel.test_txn().await;
-    let second_id = derived.id();
-    derived.retain_source(&first).unwrap();
-    derived.retain_source(&first_clone).unwrap();
+    let second_id = kernel.test_txn().await.id();
     let tracker = server.state.inner.lock().active[&first_id].calls.clone();
-    // One shared original token and one flat derived token, despite repeated input.
-    assert_eq!(tracker.len(), 2);
-    assert!(derived.deadline().instant() <= first.expiry_deadline().instant());
     // Remove only tokenless bootstrap entries so this probe starts at its subject.
     server.state.inner.lock().active.retain(|id, active| {
         assert!(*id >= first_id || active.calls.is_empty());
@@ -726,8 +720,6 @@ async fn expiry_waits_for_flat_capabilities_and_closes_binding() {
         drop(first);
         assert!(futures::poll!(&mut expiry).is_pending());
         drop(first_clone);
-        assert!(futures::poll!(&mut expiry).is_pending());
-        drop(derived);
         tokio::time::timeout(Duration::from_secs(5), expiry)
             .await
             .unwrap();

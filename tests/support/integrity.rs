@@ -249,8 +249,7 @@ fn local_integrity_failures_terminate_before_reuse() {
 
                     let state = crate::State::from(tc_collection::Collection::Tensor(tensor));
                     let response = crate::http::native_state_response(
-                        state,
-                        *request,
+                        request.into_response(state),
                         crate::http_body::Format::Json,
                     )
                     .await

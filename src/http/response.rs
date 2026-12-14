@@ -44,11 +44,11 @@ pub(super) fn tc_error_response(err: TCError, format: Format) -> Response {
 
 /// Project ordinary values; completed requests have no response body.
 pub(crate) async fn request_response(
-    response: Option<(crate::State, crate::BoundRequest)>,
+    response: Option<crate::BoundResponse>,
     format: Format,
 ) -> tc_error::TCResult<Response> {
     match response {
-        Some((state, request)) => super::native_state_response(state, request, format).await,
+        Some(response) => super::native_state_response(response, format).await,
         None => Ok(no_content()),
     }
 }

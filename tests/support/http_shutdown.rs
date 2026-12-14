@@ -3,8 +3,8 @@ use std::time::Duration;
 use hyper::{Body, Request, header, rt::Executor};
 use tower::Service;
 
-use super::{KernelService, Transport};
 use crate::{Kernel, Method};
+use super::{KernelService, Transport};
 
 #[cfg(feature = "http-client")]
 #[tokio::test]
@@ -214,6 +214,44 @@ async fn http_shutdown_waits_for_an_admitted_upload_deadline() {
     );
 
     kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_response_holds_admission_until_drop_or_body_expiry() {
+    use hyper::body::HttpBody;
+
+    let name = "host-response-admission";
+    let mut limits = crate::HostLimits::default();
+    limits.ingress.in_flight_requests = 1;
+    limits.execution.request_deadline = Duration::from_millis(500);
+    let kernel =
+        crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
+
+    let mut service = KernelService::new(kernel.clone());
+    let health = || {
+        Request::get(crate::uri::HOST_HEALTH)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let held = service.call(health()).await.unwrap();
+    assert_eq!(held.status(), 200);
+    let mut waiting = service.call(health());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(held);
+    let mut response = waiting.await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let deadline = kernel.deadline();
+    let shutdown = kernel.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    tokio::time::sleep_until(deadline.instant()).await;
+    assert!(response.body_mut().data().await.unwrap().is_err());
+    assert!(response.body_mut().data().await.is_none());
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

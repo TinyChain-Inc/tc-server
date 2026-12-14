@@ -220,9 +220,9 @@ distributed decisions or terminating the host.
 - Resources return native State; bound requests own execution and completion.
   Adapters encode ordinary results without resource-specific response flags or
   alternate serialization pipelines. Raw WASM is an upload representation only.
-- Share native view acquisition through `TxnHandle::view` and synchronous deadline
+- Open adapter views through the terminal response and share synchronous deadline
   checks through `Deadline::check`. Adapters own encoding and foreign conversion;
-  derive a pending result's deadline from its bound request.
+  derive a pending result's deadline from its terminal response.
 - Preserve one absolute deadline and request ownership through terminal projection.
   Projection does not defer or revise the completed execution decision. Native
   handoff must not serialize values, and embedded callers explicitly drain their

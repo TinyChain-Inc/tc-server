@@ -1,9 +1,11 @@
-use futures::FutureExt;
+use futures::{FutureExt, Stream};
 use get_size::GetSize;
+use tc_collection::{Collection, CollectionType, TensorLiteral};
 use tc_error::{TCError, TCResult};
 use tc_ir::Method;
 
-use crate::State;
+use crate::{State, Value};
+use super::BoundResponse;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BodyContract {
@@ -19,12 +21,11 @@ pub(crate) enum KernelTarget {
     Application(pathlink::Link),
 }
 
-/// Owns an admitted, transaction-bound request through terminal projection.
+/// Owns an admitted, transaction-bound request until execution completes.
 ///
 /// Entry admission and verification of supplied credentials precede application
 /// body decoding. Routing still enforces resource-specific authorization.
-/// Execution returns this same owner with ordinary State so projection retains
-/// its deadline, capacity, and shutdown tracking. Owning mutations commit before
+/// Execution transfers admission to the terminal result. Owning mutations commit before
 /// projection. Dropping an unexecuted request or a projected result selects no
 /// decision; cancelling active execution leaves rollback to the host-owned task.
 pub struct BoundRequest {
@@ -32,8 +33,28 @@ pub struct BoundRequest {
     method: Method,
     target: KernelTarget,
     txn: crate::TxnHandle,
+    admission: ResponsePermit,
+}
+
+/// Keeps request capacity and shutdown tracking alive during projection.
+pub(crate) struct ResponsePermit {
+    pub(super) deadline: crate::Deadline,
     _permit: crate::resources::CapacityPermit,
     _request: tokio_util::task::task_tracker::TaskTrackerToken,
+}
+
+impl ResponsePermit {
+    pub(super) fn new(
+        deadline: crate::Deadline,
+        permit: crate::resources::CapacityPermit,
+        request: tokio_util::task::task_tracker::TaskTrackerToken,
+    ) -> Self {
+        Self {
+            deadline,
+            _permit: permit,
+            _request: request,
+        }
+    }
 }
 
 impl BoundRequest {
@@ -45,37 +66,51 @@ impl BoundRequest {
         permit: crate::resources::CapacityPermit,
         request: tokio_util::task::task_tracker::TaskTrackerToken,
     ) -> Self {
+        let admission = ResponsePermit::new(txn.deadline(), permit, request);
         Self {
             kernel,
             method,
             target,
             txn,
-            _permit: permit,
-            _request: request,
+            admission,
         }
     }
 
-    pub fn txn(&self) -> &crate::TxnHandle {
+    #[cfg(any(test, feature = "http-client", feature = "http-server"))]
+    pub(crate) fn txn(&self) -> &crate::TxnHandle {
         &self.txn
-    }
-
-    /// Retain native input ownership through execution and any derived result.
-    pub async fn retain_input(
-        &mut self,
-        source: &crate::TxnHandle,
-        state: &State,
-    ) -> TCResult<State> {
-        let mut txn = self.txn.clone();
-        txn.retain_source(source)?;
-        let state = txn.deadline().run(state.retain_read(source, &txn)).await?;
-        txn.deadline().check()?;
-        txn.check_active()?;
-        self.txn = txn;
-        Ok(state)
     }
 
     pub fn deadline(&self) -> crate::Deadline {
         self.txn.deadline()
+    }
+
+    /// Construct a Tensor in this request's delegated collection workspace.
+    pub async fn tensor_literal(&self, literal: TensorLiteral) -> TCResult<State> {
+        let tensor = self.build_literal(literal.into_tensor(&self.txn)).await?;
+        Ok(State::Collection(tensor.into()))
+    }
+
+    /// Construct a BTree or Table from its schema and a pull-driven row stream.
+    pub async fn rows_literal(
+        &self,
+        class: CollectionType,
+        schema: Value,
+        rows: impl Stream<Item = TCResult<Value>> + Send,
+    ) -> TCResult<State> {
+        self.build_literal(Collection::from_rows(&self.txn, class, schema, rows))
+            .await
+            .map(State::Collection)
+    }
+
+    async fn build_literal<T>(&self, build: impl Future<Output = TCResult<T>>) -> TCResult<T> {
+        let deadline = self.deadline();
+        self.txn.check_active()?;
+        deadline.check()?;
+        let result = deadline.run(build).await;
+        self.txn.check_active()?;
+        deadline.check()?;
+        result
     }
 
     fn application_body_limit(&self) -> Option<usize> {
@@ -156,13 +191,12 @@ impl BoundRequest {
         self.application_admission().acquire(bytes).await
     }
 
-    async fn execute_result(
-        self,
-        body: Option<State>,
-    ) -> tc_error::TCResult<(Option<State>, Self)> {
+    /// Execute once and complete the owning decision before returning a projection.
+    pub async fn execute_bound(self, body: Option<State>) -> TCResult<Option<BoundResponse>> {
         self.txn.check_request()?;
         let deadline = self.deadline();
         let request = self;
+        let application = request.application_body_limit().is_some();
         let kernel = request.kernel.clone();
         let (mut response, result) = tokio::sync::oneshot::channel();
 
@@ -171,7 +205,11 @@ impl BoundRequest {
         tokio::spawn(async move {
             let work = async {
                 let result = request.execute_owned(body, &mut response).await;
-                let _ = response.send(result.map(|state| (state, request)));
+                let _ = response.send(result.map(|state| {
+                    state
+                        .filter(|_| !application)
+                        .map(|state| request.into_response(state))
+                }));
             };
 
             if std::panic::AssertUnwindSafe(work)
@@ -196,7 +234,7 @@ impl BoundRequest {
     async fn execute_owned(
         &self,
         body: Option<State>,
-        response: &mut tokio::sync::oneshot::Sender<tc_error::TCResult<(Option<State>, Self)>>,
+        response: &mut tokio::sync::oneshot::Sender<TCResult<Option<BoundResponse>>>,
     ) -> tc_error::TCResult<Option<State>> {
         let locked = self.txn.is_locked();
         let ordinary_mutation =
@@ -255,17 +293,7 @@ impl BoundRequest {
         }
     }
 
-    /// Execute and decide an owning mutation before projecting its response.
-    /// Ordinary values return this same owner for terminal projection, not for
-    /// deferred authentication or commit. PUT/POST/DELETE execution errors,
-    /// timeout, and cancellation may coordinate rollback through the host-owned task. Projection errors and dropping the owner cannot
-    /// reverse a successful commit.
-    pub async fn execute_bound(
-        self,
-        body: Option<State>,
-    ) -> tc_error::TCResult<Option<(State, Self)>> {
-        let application = self.application_body_limit().is_some();
-        let (state, request) = self.execute_result(body).await?;
-        Ok(state.filter(|_| !application).map(|state| (state, request)))
+    pub(crate) fn into_response(self, state: State) -> BoundResponse {
+        BoundResponse::new(state, self.txn, self.kernel, self.admission)
     }
 }

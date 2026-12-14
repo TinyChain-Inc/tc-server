@@ -121,13 +121,13 @@ impl Service<Request> for KernelService {
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
+        let deadline = self.kernel.deadline();
         let uri = req.uri().clone();
         let method = req.method().clone();
         let path = uri.path().to_owned();
         let kernel = self.kernel.clone();
 
         Box::pin(async move {
-            let deadline = kernel.deadline();
             let Some(format) = accept(req.headers()) else {
                 let mut response = Response::new(Body::empty());
                 *response.status_mut() = StatusCode::NOT_ACCEPTABLE;
@@ -146,7 +146,7 @@ impl Service<Request> for KernelService {
                     || path == crate::uri::HOST_METRICS
                     || path == crate::uri::HOST_PUBLIC_KEY
                 {
-                    let _request = kernel.admit_projection(deadline).await?;
+                    let admission = kernel.admit_projection(deadline).await?;
 
                     let result = match path.as_str() {
                         crate::uri::HOST_HEALTH => kernel.health(method),
@@ -157,8 +157,17 @@ impl Service<Request> for KernelService {
                         }
                     };
 
-                    return result
-                        .map(|value| super::codec::stream_response(format.encode(value), format));
+                    return result.map(|value| {
+                        super::codec::stream_response(
+                            format.encode(value),
+                            format,
+                            deadline,
+                            move || {
+                                let _admission = &admission;
+                                Ok(())
+                            },
+                        )
+                    });
                 }
 
                 let bearer = parse_bearer_token(&req);
@@ -182,7 +191,7 @@ impl Service<Request> for KernelService {
                 deadline
                     .run(Box::pin(async {
                         let request = *kernel
-                            .begin_request(method, raw_path, body_is_none, bearer)
+                            .begin_request_at(deadline, method, raw_path, body_is_none, bearer)
                             .await?;
 
                         let (body, _admission) = decode_body(req, &request, content).await?;

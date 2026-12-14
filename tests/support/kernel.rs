@@ -13,6 +13,16 @@ async fn projection_admission_shares_request_capacity_and_drains() {
     let kernel =
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
+    let response = kernel
+        .begin_request(Method::Get, "/state", true, None)
+        .await
+        .unwrap()
+        .into_response(crate::State::from(Value::from(7_u64)));
+
+    let read = || response.project::<_, ()>(|node| Ok(node.scalar().unwrap().clone()));
+    let first = read().await.unwrap().unwrap();
+    assert_eq!(first, Scalar::from(7_u64));
+
     let holder = kernel
         .begin_request(Method::Get, "/state", true, None)
         .await
@@ -24,22 +34,17 @@ async fn projection_admission_shares_request_capacity_and_drains() {
         tc_error::ErrorKind::Unavailable,
     );
 
-    let admission = kernel.admit_projection(kernel.deadline());
-    tokio::pin!(admission);
-    assert!(futures::poll!(&mut admission).is_pending());
+    let mut repeated = std::pin::pin!(read());
+    assert!(futures::poll!(&mut repeated).is_pending());
     drop(holder);
-    let projection = admission.await.unwrap();
+    assert_eq!(repeated.await.unwrap().unwrap(), first);
 
+    let projection = kernel.admit_projection(kernel.deadline()).await.unwrap();
     let shutdown = kernel.shutdown();
     tokio::pin!(shutdown);
     assert!(futures::poll!(&mut shutdown).is_pending());
     assert_eq!(
-        kernel
-            .admit_projection(kernel.deadline())
-            .await
-            .err()
-            .unwrap()
-            .code(),
+        read().await.unwrap_err().code(),
         tc_error::ErrorKind::Unavailable,
     );
 

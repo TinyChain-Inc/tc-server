@@ -69,7 +69,7 @@ pub struct TxnHandle {
     deadline: crate::Deadline,
     expires: tokio::time::Instant,
     cutoff: tokio::time::Instant,
-    activity: Arc<[tokio_util::task::task_tracker::TaskTrackerToken]>,
+    _activity: Arc<tokio_util::task::task_tracker::TaskTrackerToken>,
     graph_admitted: bool,
     execution_budget: Arc<AtomicUsize>,
     execution_depth: usize,
@@ -134,7 +134,7 @@ impl TxnHandle {
             deadline: crate::Deadline::at(server.resources().deadline().instant().min(until)),
             expires,
             cutoff,
-            activity: Arc::from([activity]),
+            _activity: Arc::new(activity),
             graph_admitted: false,
             execution_budget: Arc::new(AtomicUsize::new(
                 server.resources().limits().execution.max_op_invocations,
@@ -164,7 +164,7 @@ impl TxnHandle {
 
     /// Acquire an owned view within the projection budget and fixed expiry.
     /// Adapters retain the same budget through encoding and foreign conversion.
-    pub async fn view(
+    pub(crate) async fn view(
         &self,
         state: crate::State,
         deadline: crate::Deadline,
@@ -181,43 +181,6 @@ impl TxnHandle {
     /// Latest deadline for reuse of a retained native result.
     pub fn expiry_deadline(&self) -> crate::Deadline {
         crate::Deadline::at(self.expires)
-    }
-
-    pub(crate) fn retain_source(&mut self, source: &Self) -> tc_error::TCResult<()> {
-        self.check_active()?;
-        source.check_active()?;
-        let mut activity: Option<Vec<_>> = None;
-        for token in source.activity.iter() {
-            if !activity
-                .as_deref()
-                .unwrap_or(&self.activity)
-                .iter()
-                .any(|retained| {
-                    tokio_util::task::TaskTracker::ptr_eq(
-                        retained.task_tracker(),
-                        token.task_tracker(),
-                    )
-                })
-            {
-                let activity = activity.get_or_insert_with(|| self.activity.to_vec());
-                if activity.len() >= self.execution_limits().max_op_invocations {
-                    return Err(execution_unavailable(
-                        "retained transaction capability limit exceeded",
-                    ));
-                }
-
-                activity.push(token.clone());
-            }
-        }
-
-        // Retain only flat tokens, never another handle or its Kernel ownership.
-        if let Some(activity) = activity {
-            self.activity = activity.into();
-        }
-
-        self.expires = self.expires.min(source.expires);
-        self.deadline = crate::Deadline::at(self.deadline.instant().min(self.expires));
-        Ok(())
     }
 
     pub(crate) fn protocol_snapshot(&self) -> Option<Arc<super::ProtocolSnapshot>> {

@@ -27,8 +27,8 @@ handler borrows the Library and invokes that binding without searching the route
 again. Missing routes return `NotFound` for every verb before argument projection
 or guest access; unsupported verbs on existing routes return `MethodNotAllowed`.
 
-A `BoundRequest` owns admission capacity, the deadline, and shutdown tracking
-through terminal projection. Entry checks precede body decoding; routing still
+A `BoundRequest` transfers admission capacity, the deadline, and shutdown tracking
+to its terminal `BoundResponse` when execution completes. Entry checks precede body decoding; routing still
 enforces resource-specific authorization. Dropping an unexecuted request or a
 projected response selects no transaction outcome.
 
