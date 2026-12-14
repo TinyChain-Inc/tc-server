@@ -9,12 +9,12 @@ use tc_error::TCError;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::Service;
 
+use crate::{Kernel, Method};
 use super::{
     Body, ContentType, Request, Response, StatusCode, header,
     parse::{accept, decode_body, parse_bearer_token},
     response::tc_error_response,
 };
-use crate::{Kernel, Method};
 
 pub struct HttpServer {
     pub(super) kernel: Kernel,
@@ -158,15 +158,17 @@ impl Service<Request> for KernelService {
                     };
 
                     return result.map(|value| {
-                        super::codec::stream_response(
+                        let stream = crate::kernel::guarded_stream(
                             format.encode(value),
-                            format,
                             deadline,
                             move || {
                                 let _admission = &admission;
                                 Ok(())
                             },
-                        )
+                            std::io::Error::other,
+                        );
+
+                        super::codec::stream_response(stream, format)
                     });
                 }
 

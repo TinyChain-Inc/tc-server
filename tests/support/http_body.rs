@@ -258,13 +258,14 @@ async fn response_delivers_a_ready_row_before_stall_and_releases_the_source() {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "source failed"))
             }));
 
-        let mut response = super::stream_response(
+        let stream = crate::kernel::guarded_stream(
             source.boxed(),
-            Format::Json,
             request.deadline(),
             move || request.txn().check_active(),
+            io::Error::other,
         );
 
+        let mut response = super::stream_response(stream, Format::Json);
         let row = tokio::time::timeout(Duration::from_secs(1), async {
             let mut row = Vec::new();
             while row.len() < b"[[1],".len() {

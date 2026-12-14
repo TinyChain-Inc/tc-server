@@ -5,12 +5,11 @@ use std::{
 };
 
 use futures::{
-    StreamExt, TryStreamExt,
+    Stream, StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
 use tc_collection::{
     CollectionType, CollectionView, TensorItem, TensorItems, collection::CollectionSchema,
-    tensor::TensorSchema,
 };
 use tc_error::{TCError, TCResult};
 use tc_state::StateView;
@@ -103,22 +102,14 @@ impl Scope {
         Ok((None, Arc::new(admission?)))
     }
 
-    async fn open(self: &Arc<Self>, state: Cow<'_, State>) -> TCResult<ResponseView> {
+    async fn open(self: &Arc<Self>, state: Cow<'_, State>) -> TCResult<(StateView, ReadGuard)> {
         let (first, permit) = self.acquire().await?;
         let deadline = permit.deadline;
         let result = async {
             self.check(deadline)?;
-            let view = deadline
+            deadline
                 .run(self.txn.view(state.into_owned(), deadline))
-                .await?;
-
-            Ok::<_, TCError>(ResponseView {
-                view,
-                guard: ReadGuard {
-                    scope: Arc::clone(self),
-                    permit,
-                },
-            })
+                .await
         }
         .await;
 
@@ -129,7 +120,13 @@ impl Scope {
             })?;
         }
 
-        result
+        let view = result?;
+        let guard = ReadGuard {
+            scope: Arc::clone(self),
+            permit,
+        };
+
+        Ok((view, guard))
     }
 }
 
@@ -174,35 +171,14 @@ impl BoundResponse {
         Ok(())
     }
 
-    pub fn collection_class(&self) -> TCResult<Option<CollectionType>> {
-        self.check_metadata()?;
-        Ok(collection_class(&self.state))
-    }
-
-    pub fn tensor_schema(&self) -> TCResult<Option<TensorSchema>> {
+    /// Inspect immutable collection metadata within the response scope.
+    pub fn collection_schema(&self) -> TCResult<Option<CollectionSchema>> {
         self.check_metadata()?;
         match &self.state {
-            State::Collection(tc_collection::Collection::Tensor(tensor)) => {
-                tensor.schema().map(Some)
-            }
-            State::Chain(chain) if matches!(chain.class(), CollectionType::Tensor(_)) => {
-                let CollectionSchema::Tensor(schema) = chain.schema()? else {
-                    unreachable!("Tensor chain has a Tensor schema")
-                };
-
-                Ok(Some(schema))
-            }
+            State::Collection(collection) => collection.schema().map(Some),
+            State::Chain(chain) => chain.schema().map(Some),
             _ => Ok(None),
         }
-    }
-
-    pub fn key_width(&self) -> TCResult<Option<usize>> {
-        self.check_metadata()?;
-        Ok(match &self.state {
-            State::Collection(collection) => collection.key_width(),
-            State::Chain(chain) => chain.key_width(),
-            _ => None,
-        })
     }
 
     /// Convert under admission. An initial failure supplies its shared
@@ -259,13 +235,40 @@ impl BoundResponse {
         }
     }
 
-    pub async fn open_view(&self) -> TCResult<ResponseView> {
-        self.scope.open(Cow::Borrowed(&self.state)).await
+    /// Open a native collection under the response's transaction and admission.
+    pub async fn open_collection(&self) -> TCResult<CollectionCursor> {
+        if !matches!(&self.state, State::Collection(_) | State::Chain(_)) {
+            self.check_metadata()?;
+            return Err(TCError::bad_request("expected native collection"));
+        }
+
+        let (view, guard) = self.scope.open(Cow::Borrowed(&self.state)).await?;
+        let StateView::Collection(view) = view else {
+            return Err(TCError::internal(
+                "collection projected as a non-collection view",
+            ));
+        };
+
+        Ok(CollectionCursor { view, guard })
     }
 
     #[cfg(feature = "http-server")]
-    pub(crate) async fn into_view(self) -> TCResult<ResponseView> {
-        self.scope.open(Cow::Owned(self.state)).await
+    pub(crate) async fn encode<T, E>(
+        self,
+        encode: impl FnOnce(StateView) -> BoxStream<'static, Result<T, E>>,
+        scope_error: impl Fn(TCError) -> E + Send + 'static,
+    ) -> TCResult<impl Stream<Item = Result<T, E>> + Send + 'static>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let (view, guard) = self.scope.open(Cow::Owned(self.state)).await?;
+        Ok(guarded_stream(
+            encode(view),
+            guard.permit.deadline,
+            move || guard.check_active(),
+            scope_error,
+        ))
     }
 }
 
@@ -326,79 +329,102 @@ fn collection_class(state: &State) -> Option<CollectionType> {
     }
 }
 
-#[derive(Clone)]
 struct ReadGuard {
     scope: Arc<Scope>,
     permit: Arc<ResponsePermit>,
 }
 
 impl ReadGuard {
-    fn check(&self) -> TCResult<()> {
-        self.scope.check(self.permit.deadline)
+    fn check_active(&self) -> TCResult<()> {
+        self.scope.txn.check_active()
     }
 
     fn stream<T: Send + 'static>(
         self,
         source: BoxStream<'static, TCResult<T>>,
     ) -> BoxStream<'static, TCResult<T>> {
-        stream::try_unfold((source, self), |(mut source, guard)| async move {
-            guard.check()?;
-            let next = guard.permit.deadline.run(source.try_next()).await;
-            guard.check()?;
-            Ok(next?.map(|item| (item, (source, guard))))
-        })
+        guarded_stream(
+            source,
+            self.permit.deadline,
+            move || self.check_active(),
+            std::convert::identity,
+        )
         .boxed()
     }
 }
 
+/// Own the source and its scope until the stream ends, fails, or is dropped.
+pub(crate) fn guarded_stream<T, E>(
+    source: BoxStream<'static, Result<T, E>>,
+    deadline: Deadline,
+    check_active: impl Fn() -> TCResult<()> + Send + 'static,
+    scope_error: impl Fn(TCError) -> E + Send + 'static,
+) -> impl Stream<Item = Result<T, E>> + Send + 'static
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    stream::try_unfold(
+        (source, check_active, scope_error),
+        move |(mut source, check_active, scope_error)| async move {
+            check_active()
+                .and_then(|()| deadline.check())
+                .map_err(&scope_error)?;
+
+            let next = deadline.wait(source.try_next()).await;
+            check_active()
+                .and_then(|()| deadline.check())
+                .map_err(&scope_error)?;
+
+            Ok(next
+                .map_err(&scope_error)??
+                .map(|item| (item, (source, check_active, scope_error))))
+        },
+    )
+}
+
 /// A transaction-consistent view whose streams retain their admission.
-pub struct ResponseView {
-    view: StateView,
+pub struct CollectionCursor {
+    view: CollectionView,
     guard: ReadGuard,
 }
 
-impl ResponseView {
+impl CollectionCursor {
     pub fn deadline(&self) -> Deadline {
         self.guard.permit.deadline
     }
 
-    pub fn into_rows(self) -> TCResult<BoxStream<'static, TCResult<Value>>> {
-        let rows = match self.view {
-            StateView::Collection(CollectionView::BTree(view)) => view.into_rows(),
-            StateView::Collection(CollectionView::Table(view)) => view.into_rows(),
-            _ => return Err(TCError::bad_request("expected a BTree or Table result")),
-        };
-
-        Ok(self.guard.stream(rows))
+    /// Open logical rows and the primary-key width of a Table.
+    pub fn into_rows(self) -> TCResult<(Option<usize>, BoxStream<'static, TCResult<Value>>)> {
+        let (key_width, rows) = self.view.into_rows()?;
+        Ok((key_width, self.guard.stream(rows)))
     }
 
-    fn tensor(
-        self,
-        select: impl FnOnce(TensorItems) -> TCResult<BoxStream<'static, TCResult<TensorItem>>>,
-    ) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
-        let StateView::Collection(CollectionView::Tensor(view)) = self.view else {
-            return Err(TCError::bad_request("expected a Tensor result"));
-        };
-
-        let guard = self.guard.clone();
-        let items = view.into_elements(move || guard.check());
-        Ok(self.guard.stream(select(items)?))
-    }
-
+    /// Stream Tensor numbers or full-coordinate entries.
     pub fn into_elements(self) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
-        self.tensor(|items| Ok(items.into_elements()))
+        let (items, guard) = self.tensor_items()?;
+        Ok(guard.stream(items.into_elements()))
     }
 
+    /// Stream Tensor slices, sparse keys, or sparse key–block pairs.
     pub fn into_items(
         self,
         keys_only: Option<bool>,
         limit: usize,
     ) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
-        self.tensor(|items| items.into_items(keys_only, limit))
+        let (items, guard) = self.tensor_items()?;
+        Ok(guard.stream(items.into_items(keys_only, limit)?))
     }
 
-    #[cfg(feature = "http-server")]
-    pub(crate) fn into_wire(self) -> (StateView, impl Fn() -> TCResult<()>) {
-        (self.view, move || self.guard.check())
+    fn tensor_items(self) -> TCResult<(TensorItems, ReadGuard)> {
+        let Self { view, guard } = self;
+        let scope = Arc::clone(&guard.scope);
+        let deadline = guard.permit.deadline;
+        let items = view.into_tensor(move || scope.check(deadline))?;
+        Ok((items, guard))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/response.rs"]
+mod tests;

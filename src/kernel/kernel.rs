@@ -11,7 +11,7 @@ use crate::{
     auth::{RjwtTokenVerifier, TokenVerifier},
     txn::TxnServer,
 };
-use super::{Method, types::KernelTarget};
+use super::{Method, request::KernelTarget};
 
 type Root<T> = crate::cluster::Cluster<crate::cluster::Dir<T>>;
 
@@ -573,7 +573,7 @@ impl Kernel {
         };
 
         self.execute(
-            KernelTarget::Application(target.parse().expect("application root")),
+            &KernelTarget::Application(target.parse().expect("application root")),
             txn,
             Method::Put,
             Some(body),
@@ -617,7 +617,7 @@ impl Kernel {
 
     pub(super) async fn execute(
         &self,
-        target: KernelTarget,
+        target: &KernelTarget,
         txn: crate::TxnHandle,
         method: Method,
         body: Option<crate::State>,
@@ -628,7 +628,7 @@ impl Kernel {
             txn
         };
 
-        match &target {
+        match target {
             KernelTarget::Application(application) => {
                 self.inner.dispatch(&txn, application, method, body).await
             }

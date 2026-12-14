@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use pathlink::{Link, PathBuf, PathLabel, label, path_label};
@@ -10,13 +12,15 @@ use tc_ir::{IdRef, Map, OpDef, OpRef, Scalar, Subject, TCRef};
 use tc_value::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::{
+    BoundRequest, Kernel, Method, State, TxnHandle,
+    cluster::{AsyncHash, Cluster},
+    kernel::request::KernelTarget,
+    txn::TransactionOutcome,
+};
 use super::{
     bind, complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
 };
-use crate::cluster::{AsyncHash, Cluster};
-use crate::kernel::types::KernelTarget;
-use crate::txn::TransactionOutcome;
-use crate::{BoundRequest, Kernel, Method, State, TxnHandle};
 
 const A: PathLabel = path_label(&["service", "test", "a", "1.0.0"]);
 

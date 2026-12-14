@@ -304,19 +304,19 @@ async fn cancelled_view_hands_admission_to_a_waiting_cursor() {
 
     let result = request.into_response(State::from(Collection::BTree(tree.clone())));
 
-    let mut waiting = std::pin::pin!(result.open_view());
+    let mut waiting = std::pin::pin!(result.open_collection());
     {
-        let mut initial = std::pin::pin!(result.open_view());
+        let mut initial = std::pin::pin!(result.open_collection());
         assert!(futures::poll!(&mut initial).is_pending());
         assert!(futures::poll!(&mut waiting).is_pending());
     }
 
     tree.rollback(&writer.id()).await.unwrap();
-    let rows = waiting.await.unwrap().into_rows().unwrap();
-    let mut reopen = std::pin::pin!(result.open_view());
+    let (_, rows) = waiting.await.unwrap().into_rows().unwrap();
+    let mut reopen = std::pin::pin!(result.open_collection());
     assert!(futures::poll!(&mut reopen).is_pending());
     drop(rows);
-    let mut rows = reopen.await.unwrap().into_rows().unwrap();
+    let (_, mut rows) = reopen.await.unwrap().into_rows().unwrap();
     assert!(rows.try_next().await.unwrap().is_none());
     kernel.deadline().wait(kernel.shutdown()).await.unwrap();
 }
@@ -361,8 +361,8 @@ async fn sibling_view_waits_for_initial_projection_failure() {
         .unwrap()
         .unwrap();
 
-    let mut first = std::pin::pin!(blocked_response.open_view());
-    let mut sibling = std::pin::pin!(ready_response.open_view());
+    let mut first = std::pin::pin!(blocked_response.open_collection());
+    let mut sibling = std::pin::pin!(ready_response.open_collection());
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut sibling).is_pending());
 

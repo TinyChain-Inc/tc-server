@@ -11,6 +11,7 @@ pub(crate) fn application_root(target: &pathlink::Link) -> Option<&str> {
     matches!(root, "lib" | "class" | "service").then_some(root)
 }
 
+#[cfg(feature = "http-client")]
 pub(crate) fn is_application_root(target: &pathlink::Link) -> bool {
     target.path().len() == 1 && application_root(target).is_some()
 }

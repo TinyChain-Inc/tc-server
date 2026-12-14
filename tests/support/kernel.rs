@@ -1,7 +1,7 @@
 use tc_ir::Public;
 
-use super::*;
 use crate::BoundRequest;
+use super::*;
 
 const SERVICE_ROOT: pathlink::PathLabel = pathlink::path_label(&["service"]);
 
@@ -201,7 +201,7 @@ async fn stage_service(
     // These native lifecycle fixtures deliberately retain undecided work.
     kernel
         .execute(
-            KernelTarget::Application(SERVICE_ROOT.into()),
+            &KernelTarget::Application(SERVICE_ROOT.into()),
             txn.clone(),
             Method::Put,
             Some(crate::State::Tuple(vec![
@@ -224,7 +224,7 @@ async fn execute(
 ) -> tc_error::TCResult<crate::State> {
     let target = KernelTarget::Application(path.parse().expect("application target"));
     kernel
-        .execute(target, txn, method, body)
+        .execute(&target, txn, method, body)
         .await?
         .ok_or_else(|| tc_error::TCError::internal("ordinary request returned no response"))
 }
@@ -568,8 +568,8 @@ fn failing_mutations() -> tc_ir::Scalar {
     use tc_ir::{After, IdRef, OpDef, OpRef, Scalar, Subject, TCRef};
     use tc_value::Value;
 
+    const DATA: PathLabel = path_label(&["data"]);
     const INSERT: PathLabel = path_label(&["data", "insert"]);
-    const DELETE: PathLabel = path_label(&["data", "delete"]);
 
     let Scalar::Map(mut members) = executable_service(false) else {
         unreachable!("Service definition is a map")
@@ -585,7 +585,7 @@ fn failing_mutations() -> tc_ir::Scalar {
         ))))
     };
 
-    let delete = |key| Scalar::from(TCRef::Op(OpRef::Delete((subject(DELETE.into()), key))));
+    let delete = |key| Scalar::from(TCRef::Op(OpRef::Delete((subject(DATA.into()), key))));
 
     // The first native Chain call changes the pending collection. The second
     // fails validation before the outer Service handler returns success.
@@ -1042,12 +1042,10 @@ mod rollback_propagation {
     use tc_ir::{Method, Scalar};
     use tokio::sync::{mpsc, oneshot};
 
+    use crate::{BoundRequest, State, TxnHandle, cluster::AsyncHash, kernel::request::KernelTarget};
     use super::{
         complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
     };
-    use crate::cluster::AsyncHash;
-    use crate::kernel::types::KernelTarget;
-    use crate::{BoundRequest, State, TxnHandle};
 
     const IDENTITY: PathLabel = path_label(&["service", "test", "rollback-propagation", "1.0.0"]);
 
@@ -1409,9 +1407,10 @@ async fn collection_type_routes_do_not_host_named_resources() {
             .collect(),
     );
     let error = kernel
-        .execute(target, txn, Method::Get, None)
+        .execute(&target, txn, Method::Get, None)
         .await
         .expect_err("a deeper collection URI must not resolve as a hosted resource");
+
     assert_eq!(error.code(), tc_error::ErrorKind::NotFound);
 }
 
