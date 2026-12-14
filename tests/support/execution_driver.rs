@@ -282,7 +282,7 @@ async fn empty_tree(txn: &TxnHandle) -> Box<tc_collection::btree::BTree<TxnHandl
 #[tokio::test]
 async fn cancelled_view_hands_admission_to_a_waiting_cursor() {
     use futures::TryStreamExt;
-    use tc_collection::Collection;
+    use tc_collection::{Collection, projection::Rows};
     use tc_ir::Transact;
 
     let name = "cancelled-initial-view";
@@ -304,26 +304,26 @@ async fn cancelled_view_hands_admission_to_a_waiting_cursor() {
 
     let result = request.into_response(State::from(Collection::BTree(tree.clone())));
 
-    let mut waiting = std::pin::pin!(result.open_collection());
+    let mut waiting = std::pin::pin!(result.open(Rows));
     {
-        let mut initial = std::pin::pin!(result.open_collection());
+        let mut initial = std::pin::pin!(result.open(Rows));
         assert!(futures::poll!(&mut initial).is_pending());
         assert!(futures::poll!(&mut waiting).is_pending());
     }
 
     tree.rollback(&writer.id()).await.unwrap();
-    let (_, rows) = waiting.await.unwrap().into_rows().unwrap();
-    let mut reopen = std::pin::pin!(result.open_collection());
+    let (_, _, rows) = waiting.await.unwrap();
+    let mut reopen = std::pin::pin!(result.open(Rows));
     assert!(futures::poll!(&mut reopen).is_pending());
     drop(rows);
-    let (_, mut rows) = reopen.await.unwrap().into_rows().unwrap();
+    let (_, _, mut rows) = reopen.await.unwrap();
     assert!(rows.try_next().await.unwrap().is_none());
     kernel.deadline().wait(kernel.shutdown()).await.unwrap();
 }
 
 #[tokio::test]
 async fn sibling_view_waits_for_initial_projection_failure() {
-    use tc_collection::Collection;
+    use tc_collection::{Collection, projection::Rows};
     use tc_ir::Transact;
 
     let name = "sibling-projection";
@@ -361,8 +361,8 @@ async fn sibling_view_waits_for_initial_projection_failure() {
         .unwrap()
         .unwrap();
 
-    let mut first = std::pin::pin!(blocked_response.open_collection());
-    let mut sibling = std::pin::pin!(ready_response.open_collection());
+    let mut first = std::pin::pin!(blocked_response.open(Rows));
+    let mut sibling = std::pin::pin!(ready_response.open(Rows));
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut sibling).is_pending());
 

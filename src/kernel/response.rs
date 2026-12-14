@@ -9,13 +9,15 @@ use futures::{
     stream::{self, BoxStream},
 };
 use tc_collection::{
-    CollectionType, CollectionView, TensorItem, TensorItems, collection::CollectionSchema,
+    CollectionType,
+    collection::CollectionSchema,
+    projection::{CollectionProjection, CollectionStream},
 };
 use tc_error::{TCError, TCResult};
 use tc_state::StateView;
 use tokio::sync::Notify;
 
-use crate::{Deadline, State, TxnHandle, Value};
+use crate::{Deadline, State, TxnHandle};
 use super::{Kernel, ResponsePermit};
 
 /// A terminal result and the read scope shared by its retained collection members.
@@ -235,8 +237,11 @@ impl BoundResponse {
         }
     }
 
-    /// Open a native collection under the response's transaction and admission.
-    pub async fn open_collection(&self) -> TCResult<CollectionCursor> {
+    /// Open a typed collection stream under its response deadline and read permit.
+    pub async fn open<P: CollectionProjection>(
+        &self,
+        projection: P,
+    ) -> TCResult<(Deadline, P::Metadata, CollectionStream<P::Item>)> {
         if !matches!(&self.state, State::Collection(_) | State::Chain(_)) {
             self.check_metadata()?;
             return Err(TCError::bad_request("expected native collection"));
@@ -249,7 +254,11 @@ impl BoundResponse {
             ));
         };
 
-        Ok(CollectionCursor { view, guard })
+        let scope = Arc::clone(&guard.scope);
+        let deadline = guard.permit.deadline;
+        let (metadata, source) = projection.project(view, move || scope.check(deadline))?;
+        let (deadline, stream) = guard.stream(source);
+        Ok((deadline, metadata, stream))
     }
 
     #[cfg(feature = "http-server")]
@@ -308,7 +317,11 @@ impl<'a> ResponseNode<'a> {
     }
 
     pub fn retain_collection(self) -> Option<(CollectionType, BoundResponse)> {
-        let class = collection_class(self.state)?;
+        let class = match self.state {
+            State::Collection(collection) => collection.class(),
+            State::Chain(chain) => chain.class(),
+            _ => return None,
+        };
 
         self.retained.set(true);
         Some((
@@ -318,14 +331,6 @@ impl<'a> ResponseNode<'a> {
                 scope: Arc::clone(self.scope),
             },
         ))
-    }
-}
-
-fn collection_class(state: &State) -> Option<CollectionType> {
-    match state {
-        State::Collection(collection) => Some(collection.class()),
-        State::Chain(chain) => Some(chain.class()),
-        _ => None,
     }
 }
 
@@ -342,14 +347,17 @@ impl ReadGuard {
     fn stream<T: Send + 'static>(
         self,
         source: BoxStream<'static, TCResult<T>>,
-    ) -> BoxStream<'static, TCResult<T>> {
-        guarded_stream(
+    ) -> (Deadline, BoxStream<'static, TCResult<T>>) {
+        let deadline = self.permit.deadline;
+        let stream = guarded_stream(
             source,
-            self.permit.deadline,
+            deadline,
             move || self.check_active(),
             std::convert::identity,
         )
-        .boxed()
+        .boxed();
+
+        (deadline, stream)
     }
 }
 
@@ -381,48 +389,6 @@ where
                 .map(|item| (item, (source, check_active, scope_error))))
         },
     )
-}
-
-/// A transaction-consistent view whose streams retain their admission.
-pub struct CollectionCursor {
-    view: CollectionView,
-    guard: ReadGuard,
-}
-
-impl CollectionCursor {
-    pub fn deadline(&self) -> Deadline {
-        self.guard.permit.deadline
-    }
-
-    /// Open logical rows and the primary-key width of a Table.
-    pub fn into_rows(self) -> TCResult<(Option<usize>, BoxStream<'static, TCResult<Value>>)> {
-        let (key_width, rows) = self.view.into_rows()?;
-        Ok((key_width, self.guard.stream(rows)))
-    }
-
-    /// Stream Tensor numbers or full-coordinate entries.
-    pub fn into_elements(self) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
-        let (items, guard) = self.tensor_items()?;
-        Ok(guard.stream(items.into_elements()))
-    }
-
-    /// Stream Tensor slices, sparse keys, or sparse key–block pairs.
-    pub fn into_items(
-        self,
-        keys_only: Option<bool>,
-        limit: usize,
-    ) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
-        let (items, guard) = self.tensor_items()?;
-        Ok(guard.stream(items.into_items(keys_only, limit)?))
-    }
-
-    fn tensor_items(self) -> TCResult<(TensorItems, ReadGuard)> {
-        let Self { view, guard } = self;
-        let scope = Arc::clone(&guard.scope);
-        let deadline = guard.permit.deadline;
-        let items = view.into_tensor(move || scope.check(deadline))?;
-        Ok((items, guard))
-    }
 }
 
 #[cfg(test)]

@@ -12,4 +12,4 @@ pub(crate) use request::ResponsePermit;
 pub use request::{BodyContract, BoundRequest};
 #[cfg(feature = "http-server")]
 pub(crate) use response::guarded_stream;
-pub use response::{BoundResponse, CollectionCursor, ResponseNode};
+pub use response::{BoundResponse, ResponseNode};
