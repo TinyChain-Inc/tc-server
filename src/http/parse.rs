@@ -1,56 +1,41 @@
-use futures::TryStreamExt;
-use hyper::body::HttpBody;
-use hyper::header::AUTHORIZATION;
+use futures::{Stream, TryStreamExt};
+use tc_collection::StorageContext;
 use tc_error::{TCError, TCResult};
-use tokio::sync::OwnedSemaphorePermit;
 
-use crate::BodyContract;
-use super::Request;
-
-pub(crate) fn parse_bearer_token(req: &Request) -> Option<String> {
-    req.headers()
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()
-        .and_then(crate::auth::bearer_token)
-        .map(str::to_owned)
-}
+use super::ContentType;
 
 /// Decode transport representations without selecting or executing an operation.
-pub(crate) async fn decode_body(
-    req: Request,
-    request: &crate::BoundRequest,
-) -> TCResult<(Option<crate::State>, Option<OwnedSemaphorePermit>)> {
-    let content_type = req
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
-
-    let contract = request.body_contract(content_type)?;
-    let (limit, admission) = match contract {
-        BodyContract::Native(_) if req.body().size_hint().exact() == Some(0) => {
-            return Ok((None, None));
-        }
-        BodyContract::Native(limit) => (limit, None),
-        BodyContract::Definition(limit) | BodyContract::Wasm(limit) => {
-            (limit, Some(request.application_admission()))
-        }
-    };
-
-    let mut body = crate::http_body::BoundedBody::new(req.into_body(), limit, admission);
-    let result = if matches!(contract, BodyContract::Wasm(_)) {
-        (&mut body)
+pub(super) async fn decode_body<Txn: StorageContext>(
+    body: impl Stream<Item = hyper::Result<bytes::Bytes>> + Send + Unpin,
+    txn: &Txn,
+    limit: usize,
+    installation: Option<pathlink::Label>,
+    content: ContentType,
+) -> TCResult<tc_state::State<Txn>> {
+    let mut body = crate::http_body::BoundedBody::new(body, limit);
+    let result = match (installation, content.for_request(installation)?) {
+        (_, ContentType::Wasm) => (&mut body)
             .try_fold(Vec::new(), |mut bytes, chunk| async move {
                 bytes.extend_from_slice(&chunk);
                 Ok(bytes)
             })
             .await
             .map_err(|error| TCError::bad_request(error.to_string()))
-            .and_then(|bytes| crate::wasm_installation(bytes.into()))
-    } else {
-        request.decode_json(&mut body).await
+            .and_then(|bytes| crate::wasm_installation(bytes.into())),
+        (Some(_), ContentType::State(format)) => format
+            .decode::<crate::Definition>((), &mut body)
+            .await
+            .map(Into::into)
+            .map_err(TCError::bad_request),
+        (None, ContentType::State(format)) => format
+            .decode(txn.clone(), &mut body)
+            .await
+            .map_err(TCError::bad_request),
     };
 
-    let state = result.map_err(|error| body.take_failure().unwrap_or(error))?;
-    Ok((Some(state), body.permit.take()))
+    if body.exceeded() {
+        Err(crate::literal::body_too_large(limit))
+    } else {
+        result
+    }
 }

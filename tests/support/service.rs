@@ -46,14 +46,24 @@ pub(crate) fn definition(table: bool) -> tc_ir::Scalar {
         collection,
     ))));
     let parameter = |name: &str| Scalar::from(TCRef::Id(IdRef::new(name.parse().unwrap())));
+    let (key, value) = if table {
+        (
+            Scalar::default(),
+            Scalar::Tuple(vec![parameter("key"), parameter("value")]),
+        )
+    } else {
+        (parameter("key"), parameter("value"))
+    };
+
     let insert = Scalar::from(TCRef::Op(OpRef::Put((
         Subject::Ref(
             IdRef::new("self".parse().unwrap()),
-            "/data/insert".parse().unwrap(),
+            "/data".parse().unwrap(),
         ),
-        parameter("key"),
-        parameter("value"),
+        key,
+        value,
     ))));
+
     Scalar::Map(
         [
             ("data".parse().unwrap(), chain),
@@ -143,7 +153,7 @@ pub(crate) fn tensor_definition() -> tc_ir::Scalar {
         );
 
         // Read the other member so the graph's retained source does not hold a
-        // read lease on the assignment target. Replicated arguments stay Scalar IR.
+        // read lease on the assignment target. The leader forwards the captured Tensor.
         let source_member = if sparse { "dense" } else { "sparse" };
         let source = Scalar::from(TCRef::Op(OpRef::Post((
             Subject::Ref(

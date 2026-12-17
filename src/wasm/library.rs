@@ -1,24 +1,28 @@
+use std::sync::Arc;
+
 use async_hash::{Digest as _, Sha256};
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use pathlink::PathSegment;
 use tc_error::{TCError, TCResult};
-use tc_ir::Scalar;
-use wasmtime::{Func, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder};
+use tc_ir::{Map, Scalar};
+use tokio::sync::{Mutex, OwnedSemaphorePermit};
+use wasmtime::{
+    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 use super::manifest::{RouteBinding, decode_entry};
 
 /// Loads a TinyChain-compatible Library embedded in a WASM module.
-#[derive(Clone)]
 pub(crate) struct WasmLibrary {
     identity: pathlink::Link,
-    definition: Scalar,
+    members: Map<Scalar>,
     module_hash: [u8; 32],
-    bindings: std::sync::Arc<[RouteBinding]>,
+    bindings: Arc<[RouteBinding]>,
     // Wasmtime requires exclusive mutable access to a Store. The Option lets
     // an errored guest instance be discarded before rebuilding it.
-    instance: std::sync::Arc<tokio::sync::Mutex<Option<WasmInstance>>>,
-    module: std::sync::Arc<Module>,
+    instance: Arc<Mutex<Option<WasmInstance>>>,
+    module: Module,
     limits: WasmLimits,
 }
 
@@ -29,17 +33,13 @@ pub(crate) struct WasmLimits {
     pub(crate) result_bytes: usize,
 }
 
-struct WasmStore {
-    limits: StoreLimits,
-}
-
 struct WasmInstance {
-    store: Store<WasmStore>,
+    store: Store<StoreLimits>,
     memory: Memory,
-    alloc: Func,
-    free: Func,
+    alloc: TypedFunc<i32, i32>,
+    free: TypedFunc<(i32, i32), ()>,
     // Binding positions stay stable when an errored guest instance is rebuilt.
-    routes: Vec<Func>,
+    routes: Vec<TypedFunc<(i32, i32, i32, i32), i64>>,
 }
 
 struct WasmRoute<'a> {
@@ -54,8 +54,8 @@ impl tc_ir::Route<crate::State> for WasmLibrary {
     ) -> Option<Box<dyn tc_ir::Handler<'a, crate::State> + 'a>> {
         let binding = self
             .bindings
-            .iter()
-            .position(|binding| binding.path == path)?;
+            .binary_search_by(|binding| binding.path[..].cmp(path))
+            .ok()?;
 
         Some(Box::new(WasmRoute {
             library: self,
@@ -73,11 +73,7 @@ impl<'a> tc_ir::Handler<'a, crate::State> for WasmRoute<'a> {
             Box::pin(async move {
                 let view = txn.view(crate::State::from(key), txn.deadline()).await?;
                 let body = encode_guest_json(view, txn.request_body_limit()).await?;
-                let txn_id = txn.id().to_string();
-                let bytes = self
-                    .library
-                    .call_route(self.binding, txn_id.as_bytes(), &body, txn.deadline())
-                    .await?;
+                let bytes = self.library.call_route(self.binding, txn, body).await?;
 
                 let input = stream::iter([Ok::<_, std::io::Error>(Bytes::from(bytes))]);
                 destream_json::try_decode(txn.clone(), input)
@@ -89,36 +85,42 @@ impl<'a> tc_ir::Handler<'a, crate::State> for WasmRoute<'a> {
 }
 
 impl WasmLibrary {
-    pub(crate) async fn from_module(
-        module: std::sync::Arc<Module>,
-        bytes: std::sync::Arc<[u8]>,
+    pub(crate) async fn compile(
+        engine: Engine,
+        bytes: Arc<[u8]>,
         limits: WasmLimits,
+        deadline: crate::Deadline,
+        permit: OwnedSemaphorePermit,
     ) -> TCResult<Self> {
-        let bootstrap_module = std::sync::Arc::clone(&module);
-        let (mut active, instance, entry) = tokio::task::spawn_blocking(move || {
-            let (mut active, instance) = WasmInstance::new(&bootstrap_module, limits)?;
-            let entry = WasmInstance::load_entry_bytes(
-                &mut active.store,
-                &instance,
-                &active.memory,
-                limits.result_bytes,
-            )?;
+        // Cancellation cannot stop a blocking task. Keep admission with the
+        // worker until both compilation and guest initialization finish.
+        let startup = tokio::task::spawn_blocking(move || {
+            deadline.check()?;
+            let module = Module::from_binary(&engine, &bytes)
+                .map_err(|error| TCError::bad_request(format!("invalid WASM module: {error}")))?;
 
-            Ok::<_, TCError>((active, instance, entry))
-        })
-        .await
-        .map_err(|error| TCError::internal(format!("WASM startup task failed: {error}")))??;
+            deadline.check()?;
+            let (mut active, instance) = WasmInstance::new(&module, limits)?;
+            let entry = active.load_entry_bytes(&instance, limits.result_bytes)?;
+            let module_hash = Sha256::digest(bytes).into();
+            Ok::<_, TCError>((module, module_hash, active, instance, entry, permit))
+        });
 
+        let (module, module_hash, mut active, instance, entry, _permit) = startup
+            .await
+            .map_err(|error| TCError::internal(format!("WASM startup task failed: {error}")))??;
+
+        deadline.check()?;
         let entry = decode_entry(entry).await?;
-        let (identity, definition, bindings) = (entry.identity, entry.definition, entry.routes);
-        active.bind_routes(&instance, &bindings)?;
+        active.bind_routes(&instance, &entry.routes)?;
+        deadline.check()?;
 
         Ok(Self {
-            identity,
-            definition,
-            module_hash: Sha256::digest(bytes).into(),
-            bindings: bindings.into(),
-            instance: std::sync::Arc::new(tokio::sync::Mutex::new(Some(active))),
+            identity: entry.identity,
+            members: entry.members,
+            module_hash,
+            bindings: entry.routes.into(),
+            instance: Arc::new(Mutex::new(Some(active))),
             module,
             limits,
         })
@@ -128,44 +130,43 @@ impl WasmLibrary {
         &self.identity
     }
 
-    pub(crate) fn definition(&self) -> &Scalar {
-        &self.definition
+    pub(crate) fn members(&self) -> &Map<Scalar> {
+        &self.members
     }
 
     pub(crate) fn module_hash(&self) -> [u8; 32] {
         self.module_hash
     }
 
-    pub(crate) fn bindings(&self) -> impl ExactSizeIterator<Item = &RouteBinding> {
-        self.bindings.iter()
-    }
-
     async fn call_route(
         &self,
         binding: usize,
-        txn_id: &[u8],
-        body: &[u8],
-        deadline: crate::Deadline,
+        txn: &crate::TxnHandle,
+        body: Vec<u8>,
     ) -> TCResult<Vec<u8>> {
+        let deadline = txn.deadline();
         let mut instance = deadline
-            .wait(std::sync::Arc::clone(&self.instance).lock_owned())
+            .wait(Arc::clone(&self.instance).lock_owned())
             .await?;
-        let txn_id = txn_id.to_vec();
-        let body = body.to_vec();
-        let module = std::sync::Arc::clone(&self.module);
-        let bindings = std::sync::Arc::clone(&self.bindings);
+
+        let txn_id = txn.id().to_string();
+        let module = self.module.clone();
+        let bindings = Arc::clone(&self.bindings);
         let limits = self.limits;
         let task = tokio::task::spawn_blocking(move || {
+            deadline.check()?;
             let Some(mut active) = instance.take() else {
                 return Err(TCError::internal("WASM instance is unavailable"));
             };
 
-            let result = active.call_route(binding, &txn_id, &body, limits);
+            let result = active.call_route(binding, txn_id.as_bytes(), &body, limits);
             if result.is_ok() {
                 *instance = Some(active);
             } else {
+                drop(active);
                 *instance = WasmInstance::from_bindings(&module, limits, &bindings).ok();
             }
+
             result
         });
 
@@ -185,83 +186,30 @@ impl WasmInstance {
         limits: WasmLimits,
     ) -> TCResult<Vec<u8>> {
         self.store.set_fuel(limits.fuel).map_err(map_wasm_error)?;
-        let func = self.routes[binding];
 
+        // Any failure discards the entire Store. Only a reusable instance needs
+        // to release guest allocations, and a trapped guest must not run again.
         let (txn_ptr, txn_len) = self.write_buffer(txn_id, limits.memory_bytes)?;
-        let (body_ptr, body_len) = if body.is_empty() {
-            (0, 0)
-        } else {
-            match self.write_buffer(body, limits.memory_bytes) {
-                Ok(buffer) => buffer,
-                Err(error) => {
-                    let _ = self.free_buffer(txn_ptr, txn_len);
-                    return Err(error);
-                }
-            }
-        };
+        let (body_ptr, body_len) = self.write_buffer(body, limits.memory_bytes)?;
+        let packed = self.routes[binding]
+            .call(&mut self.store, (txn_ptr, txn_len, body_ptr, body_len))
+            .map_err(map_wasm_error)?;
 
-        let typed = match func.typed::<(i32, i32, i32, i32), i64>(&self.store) {
-            Ok(typed) => typed,
-            Err(error) => {
-                let _ = self.free_buffer(txn_ptr, txn_len);
-                let _ = self.free_buffer(body_ptr, body_len);
-                return Err(map_wasm_error(error));
-            }
-        };
-        let packed = match typed.call(&mut self.store, (txn_ptr, txn_len, body_ptr, body_len)) {
-            Ok(packed) => packed,
-            Err(error) => {
-                let _ = self.free_buffer(txn_ptr, txn_len);
-                let _ = self.free_buffer(body_ptr, body_len);
-                return Err(map_wasm_error(error));
-            }
-        };
-        let (result_ptr, result_len) = unpack_wasm_pair(packed);
-
-        let bytes = self.read_buffer(result_ptr, result_len, limits.result_bytes);
-        let cleanup = [
-            self.free_buffer(txn_ptr, txn_len),
-            self.free_buffer(body_ptr, body_len),
-            if result_ptr >= 0 {
-                self.free_buffer(result_ptr, result_len)
-            } else {
-                Ok(())
-            },
-        ]
-        .into_iter()
-        .find_map(Result::err);
-
-        match (bytes, cleanup) {
-            (Err(error), _) | (Ok(_), Some(error)) => Err(error),
-            (Ok(bytes), None) => Ok(bytes),
-        }
+        let bytes = self.take_result(packed, limits.result_bytes)?;
+        self.free_buffer(txn_ptr, txn_len)?;
+        self.free_buffer(body_ptr, body_len)?;
+        Ok(bytes)
     }
 
-    fn load_entry_bytes(
-        store: &mut Store<WasmStore>,
-        instance: &Instance,
-        memory: &Memory,
-        result_limit: usize,
-    ) -> TCResult<Vec<u8>> {
-        let func = instance
-            .get_func(&mut *store, "tc_library_entry")
-            .ok_or_else(|| TCError::internal("missing tc_library_entry export"))?;
-        let typed = func.typed::<(), i64>(&mut *store).map_err(map_wasm_error)?;
-        let packed = typed.call(&mut *store, ()).map_err(map_wasm_error)?;
-        let (ptr, len) = unpack_wasm_pair(packed);
-        let bytes = read_memory(store, memory, ptr, len, result_limit);
-        let cleanup = if len > 0 {
-            instance
-                .get_typed_func::<(i32, i32), ()>(&mut *store, "free")
-                .map_err(map_wasm_error)
-                .and_then(|free| free.call(&mut *store, (ptr, len)).map_err(map_wasm_error))
-        } else {
-            Ok(())
-        };
-        match (bytes, cleanup) {
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-            (Ok(bytes), Ok(())) => Ok(bytes),
-        }
+    fn load_entry_bytes(&mut self, instance: &Instance, limit: usize) -> TCResult<Vec<u8>> {
+        let entry = instance
+            .get_func(&mut self.store, "tc_library_entry")
+            .ok_or_else(|| TCError::internal("missing tc_library_entry export"))?
+            .typed::<(), i64>(&self.store)
+            .map_err(map_wasm_error)?;
+
+        let packed = entry.call(&mut self.store, ()).map_err(map_wasm_error)?;
+        self.take_result(packed, limit)
     }
 
     fn write_buffer(&mut self, data: &[u8], memory_limit: usize) -> TCResult<(i32, i32)> {
@@ -271,35 +219,55 @@ impl WasmInstance {
 
         let len = i32::try_from(data.len())
             .map_err(|_| TCError::bad_request("payload too large for wasm memory"))?;
-        let alloc = self
+
+        let ptr = self
             .alloc
-            .typed::<i32, i32>(&self.store)
+            .call(&mut self.store, len)
             .map_err(map_wasm_error)?;
-        let ptr = alloc.call(&mut self.store, len).map_err(map_wasm_error)?;
-        let range = checked_memory_range(&self.store, &self.memory, ptr, len, memory_limit)?;
-        self.memory
-            .write(&mut self.store, range.start, data)
-            .map_err(|error| TCError::bad_request(format!("WASM memory write failed: {error}")))?;
+
+        let range = self.checked_range(ptr, len, memory_limit)?;
+        self.memory.data_mut(&mut self.store)[range].copy_from_slice(data);
         Ok((ptr, len))
     }
 
-    fn read_buffer(&mut self, ptr: i32, len: i32, result_limit: usize) -> TCResult<Vec<u8>> {
-        if len == 0 {
-            return Ok(Vec::new());
+    fn take_result(&mut self, packed: i64, limit: usize) -> TCResult<Vec<u8>> {
+        let ptr = packed as i32;
+        let len = (packed >> 32) as i32;
+        let range = self.checked_range(ptr, len, limit)?;
+        let bytes = self.memory.data(&self.store)[range].to_vec();
+        self.free_buffer(ptr, len)?;
+        Ok(bytes)
+    }
+
+    fn checked_range(&self, ptr: i32, len: i32, limit: usize) -> TCResult<std::ops::Range<usize>> {
+        let ptr =
+            usize::try_from(ptr).map_err(|_| TCError::bad_request("negative WASM pointer"))?;
+
+        let len = usize::try_from(len).map_err(|_| TCError::bad_request("negative WASM length"))?;
+        if len > limit {
+            return Err(TCError::bad_request(format!(
+                "WASM buffer exceeds the {limit}-byte limit"
+            )));
         }
-        read_memory(&mut self.store, &self.memory, ptr, len, result_limit)
+
+        let end = ptr
+            .checked_add(len)
+            .ok_or_else(|| TCError::bad_request("WASM memory range overflow"))?;
+
+        if end > self.memory.data_size(&self.store) {
+            return Err(TCError::bad_request("WASM memory range is out of bounds"));
+        }
+
+        Ok(ptr..end)
     }
 
     fn free_buffer(&mut self, ptr: i32, len: i32) -> TCResult<()> {
-        if len == 0 {
-            return Ok(());
+        if len > 0 {
+            self.free
+                .call(&mut self.store, (ptr, len))
+                .map_err(map_wasm_error)?;
         }
-        let free = self
-            .free
-            .typed::<(i32, i32), ()>(&self.store)
-            .map_err(map_wasm_error)?;
-        free.call(&mut self.store, (ptr, len))
-            .map_err(map_wasm_error)?;
+
         Ok(())
     }
 
@@ -323,14 +291,8 @@ impl WasmInstance {
             .trap_on_grow_failure(true)
             .build();
 
-        let mut store = Store::new(
-            module.engine(),
-            WasmStore {
-                limits: store_limits,
-            },
-        );
-
-        store.limiter(|state| &mut state.limits);
+        let mut store = Store::new(module.engine(), store_limits);
+        store.limiter(|limits| limits);
         store.set_fuel(limits.fuel).map_err(map_wasm_error)?;
         let instance = Instance::new(&mut store, module, &[]).map_err(map_wasm_error)?;
         let memory = instance
@@ -339,11 +301,15 @@ impl WasmInstance {
 
         let alloc = instance
             .get_func(&mut store, "alloc")
-            .ok_or_else(|| TCError::internal("WASM module must export alloc"))?;
+            .ok_or_else(|| TCError::internal("WASM module must export alloc"))?
+            .typed(&store)
+            .map_err(map_wasm_error)?;
 
         let free = instance
             .get_func(&mut store, "free")
-            .ok_or_else(|| TCError::internal("WASM module must export free"))?;
+            .ok_or_else(|| TCError::internal("WASM module must export free"))?
+            .typed(&store)
+            .map_err(map_wasm_error)?;
 
         Ok((
             Self {
@@ -366,10 +332,11 @@ impl WasmInstance {
                     .ok_or_else(|| {
                         TCError::internal(format!(
                             "missing export {} for route {}",
-                            binding.export,
-                            pathlink::Path::from(binding.path.as_slice())
+                            binding.export, binding.path
                         ))
-                    })
+                    })?
+                    .typed(&self.store)
+                    .map_err(map_wasm_error)
             })
             .collect::<TCResult<_>>()?;
 
@@ -402,44 +369,6 @@ where
     Ok(bytes)
 }
 
-fn checked_memory_range(
-    store: &Store<WasmStore>,
-    memory: &Memory,
-    ptr: i32,
-    len: i32,
-    max_len: usize,
-) -> TCResult<std::ops::Range<usize>> {
-    let ptr = usize::try_from(ptr).map_err(|_| TCError::bad_request("negative WASM pointer"))?;
-    let len = usize::try_from(len).map_err(|_| TCError::bad_request("negative WASM length"))?;
-    if len > max_len {
-        return Err(TCError::bad_request(format!(
-            "WASM result exceeds the {max_len}-byte limit"
-        )));
-    }
-    let end = ptr
-        .checked_add(len)
-        .ok_or_else(|| TCError::bad_request("WASM memory range overflow"))?;
-    if end > memory.data_size(store) {
-        return Err(TCError::bad_request("WASM memory range is out of bounds"));
-    }
-    Ok(ptr..end)
-}
-
-fn read_memory(
-    store: &mut Store<WasmStore>,
-    memory: &Memory,
-    ptr: i32,
-    len: i32,
-    max_len: usize,
-) -> TCResult<Vec<u8>> {
-    let range = checked_memory_range(store, memory, ptr, len, max_len)?;
-    let mut buf = vec![0u8; range.len()];
-    memory
-        .read(store, range.start, &mut buf)
-        .map_err(|error| TCError::bad_request(format!("WASM memory read failed: {error}")))?;
-    Ok(buf)
-}
-
 fn map_wasm_error(err: wasmtime::Error) -> TCError {
     if matches!(
         err.downcast_ref::<wasmtime::Trap>(),
@@ -452,13 +381,6 @@ fn map_wasm_error(err: wasmtime::Error) -> TCError {
     } else {
         TCError::bad_request(format!("WASM error: {err}"))
     }
-}
-
-fn unpack_wasm_pair(value: i64) -> (i32, i32) {
-    let value = value as u64;
-    let ptr = (value & 0xffff_ffff) as u32 as i32;
-    let len = (value >> 32) as u32 as i32;
-    (ptr, len)
 }
 
 #[cfg(test)]

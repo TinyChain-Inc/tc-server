@@ -4,23 +4,22 @@ use std::sync::Arc;
 
 use pathlink::{Link, PathSegment};
 use tc_error::{TCError, TCResult};
-use tc_ir::{GetHandler, Handler, Map, PutHandler, Route, Scalar, Transact, TxnId, Typed};
+use tc_ir::{GetHandler, Handler, Map, PutHandler, Route, Scalar, TxnId, Typed};
 
 use crate::storage::ApplicationBlock;
 
 const MANIFEST: &str = "manifest.json";
-
 const MODULE: &str = "module.wasm";
 
 pub(crate) struct Root<'a> {
-    libraries: &'a crate::cluster::Cluster<crate::cluster::Dir<Library>>,
+    libraries: &'a Arc<crate::cluster::Cluster<crate::cluster::Dir<Library>>>,
     #[cfg(feature = "wasm")]
     compiler: &'a crate::library::compiler::Compiler,
 }
 
 impl<'a> Root<'a> {
     pub(crate) fn new(
-        libraries: &'a crate::cluster::Cluster<crate::cluster::Dir<Library>>,
+        libraries: &'a Arc<crate::cluster::Cluster<crate::cluster::Dir<Library>>>,
         #[cfg(feature = "wasm")] compiler: &'a crate::library::compiler::Compiler,
     ) -> Self {
         Self {
@@ -38,10 +37,7 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
     {
         Some(Box::new(move |txn, key, value| {
             Box::pin(async move {
-                #[cfg(not(feature = "wasm"))]
-                let module_type = None::<std::convert::Infallible>;
-
-                let (identity, definition, module) = match (key, value) {
+                match (key, value) {
                     (
                         Scalar::Value(tc_value::Value::None),
                         crate::State::Scalar(Scalar::Value(tc_value::Value::Bytes(bytes))),
@@ -53,89 +49,34 @@ impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
                                 .module(Arc::clone(&bytes), txn.deadline())
                                 .await?;
 
-                            (
-                                module.identity().clone(),
-                                module.definition().clone(),
-                                Some((bytes, module)),
-                            )
+                            let identity = module.identity().clone();
+                            Arc::clone(self.libraries)
+                                .install(txn, &identity, || {
+                                    Ok((LibraryRuntime::Wasm(Box::new(module)), Some(bytes)))
+                                })
+                                .await
                         }
 
                         #[cfg(not(feature = "wasm"))]
                         {
                             let _ = bytes;
-                            return Err(TCError::new(
+                            Err(TCError::new(
                                 tc_error::ErrorKind::NotImplemented,
                                 "this host does not support WASM Libraries",
-                            ));
+                            ))
                         }
                     }
-                    (key, value) => {
-                        let (identity, definition) = crate::literal::into_put(key, value)?;
-                        #[cfg(feature = "wasm")]
-                        let module_type = None;
-
-                        (identity, definition, module_type)
-                    }
-                };
-
-                self.libraries
-                    .clone()
-                    .create_item_if_absent(
-                        txn,
-                        &identity,
-                        || {
-                            let analysis = crate::ir::compile_ir_library(definition.clone())?;
-                            let (runtime, bytes) = match module {
-                                #[cfg(feature = "wasm")]
-                                Some((bytes, module)) => {
-                                    (LibraryRuntime::wasm(analysis.members, module)?, Some(bytes))
-                                }
-                                None => (LibraryRuntime::Json(analysis.members), None),
-                                #[cfg(not(feature = "wasm"))]
-                                Some(never) => match never {},
-                            };
-
-                            Ok((runtime, bytes, definition, analysis.requirements))
-                        },
-                        |existing, (runtime, _, _, _)| existing.runtime.hash() == runtime.hash(),
-                        |(runtime, bytes, definition, requirements)| async {
-                            let (key, value) = match &bytes {
-                                Some(bytes) => (
-                                    Scalar::default(),
-                                    crate::State::from(tc_value::Value::from(Arc::clone(bytes))),
-                                ),
-                                None => (
-                                    tc_value::Value::from(identity.clone()).into(),
-                                    crate::State::from(definition),
-                                ),
-                            };
-
-                            Ok(((key, value), |storage| {
-                                Library::create(
-                                    txn.id(),
-                                    storage,
-                                    identity.clone(),
-                                    requirements,
-                                    runtime,
-                                    bytes,
-                                )
-                            }))
-                        },
-                    )
-                    .await
+                    (key, value) => self.libraries.install_definition(txn, key, value).await,
+                }
             })
         }))
     }
 }
 
-#[derive(Clone)]
-enum LibraryRuntime {
+pub(crate) enum LibraryRuntime {
     Json(Map<Scalar>),
     #[cfg(feature = "wasm")]
-    Wasm {
-        members: Map<Scalar>,
-        module: Arc<crate::wasm::WasmLibrary>,
-    },
+    Wasm(Box<crate::wasm::WasmLibrary>),
 }
 
 impl LibraryRuntime {
@@ -143,32 +84,15 @@ impl LibraryRuntime {
         match self {
             Self::Json(members) => members,
             #[cfg(feature = "wasm")]
-            Self::Wasm { members, .. } => members,
+            Self::Wasm(module) => module.members(),
         }
-    }
-
-    #[cfg(feature = "wasm")]
-    fn wasm(members: Map<Scalar>, module: crate::wasm::WasmLibrary) -> TCResult<Self> {
-        if module
-            .bindings()
-            .any(|binding| crate::ir::member(&members, &binding.path).is_none())
-        {
-            return Err(TCError::bad_request(
-                "a WASM export does not correspond to an embedded Library member",
-            ));
-        }
-
-        Ok(Self::Wasm {
-            members,
-            module: Arc::new(module),
-        })
     }
 
     fn module_hash(&self) -> Option<[u8; 32]> {
         match self {
             Self::Json(_) => None,
             #[cfg(feature = "wasm")]
-            Self::Wasm { module, .. } => Some(module.module_hash()),
+            Self::Wasm(module) => Some(module.module_hash()),
         }
     }
 
@@ -180,10 +104,8 @@ impl LibraryRuntime {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct Library {
     storage: txfs::Dir<TxnId, ApplicationBlock>,
-    identity: Link,
     runtime: LibraryRuntime,
     scope: Arc<crate::txn::DependencyScope>,
 }
@@ -192,52 +114,18 @@ impl Library {
     fn new(
         storage: txfs::Dir<TxnId, ApplicationBlock>,
         identity: Link,
-        requirements: crate::txn::Requirements,
         runtime: LibraryRuntime,
     ) -> Self {
         let scope = Arc::new(crate::txn::DependencyScope::new(
-            identity.clone(),
-            requirements,
+            identity,
+            runtime.members().values(),
         ));
 
         Self {
             storage,
-            identity,
             runtime,
             scope,
         }
-    }
-
-    async fn create(
-        txn_id: TxnId,
-        storage: txfs::Dir<TxnId, ApplicationBlock>,
-        identity: Link,
-        requirements: crate::txn::Requirements,
-        runtime: LibraryRuntime,
-        module: Option<Arc<[u8]>>,
-    ) -> TCResult<Self> {
-        if let Some(bytes) = module {
-            storage
-                .create_file(
-                    txn_id,
-                    MODULE.parse().expect("module file name"),
-                    ApplicationBlock::Module(bytes),
-                )
-                .await?;
-        }
-
-        storage
-            .create_file(
-                txn_id,
-                MANIFEST.parse().expect("manifest file name"),
-                ApplicationBlock::Manifest(Box::new(crate::Definition(
-                    identity.clone(),
-                    Scalar::Map(runtime.members().clone()),
-                ))),
-            )
-            .await?;
-
-        Ok(Self::new(storage, identity, requirements, runtime))
     }
 
     pub(crate) async fn load(
@@ -266,6 +154,28 @@ impl Library {
 
         let manifest =
             manifest.ok_or_else(|| TCError::bad_request("Library manifest is missing"))?;
+
+        // Release the module file before entering the compiler or opening the manifest.
+        #[cfg(feature = "wasm")]
+        let module = if let Some(module) = module {
+            let bytes = {
+                let block = module
+                    .read::<ApplicationBlock>(txn_id)
+                    .await
+                    .map_err(TCError::from)?;
+
+                let ApplicationBlock::Module(bytes) = &*block else {
+                    return Err(TCError::bad_request("unsupported Library module"));
+                };
+
+                Arc::clone(bytes)
+            };
+
+            Some(compiler.module(bytes, compiler.deadline()).await?)
+        } else {
+            None
+        };
+
         let block = manifest
             .read::<ApplicationBlock>(txn_id)
             .await
@@ -276,84 +186,105 @@ impl Library {
         };
 
         let crate::Definition(identity, definition) = definition.as_ref();
-
         crate::uri::validate_identity(identity, "lib")?;
-        let analysis = crate::ir::compile_ir_library(Scalar::clone(definition))?;
-        match module {
-            None => Ok(Self::new(
-                storage,
-                identity.clone(),
-                analysis.requirements,
-                LibraryRuntime::Json(analysis.members),
-            )),
-            Some(module) => {
-                let block = module
-                    .read::<ApplicationBlock>(txn_id)
-                    .await
-                    .map_err(TCError::from)?;
+        let Scalar::Map(members) = definition else {
+            return Err(TCError::bad_request("a Library definition must be a map"));
+        };
 
-                let ApplicationBlock::Module(bytes) = &*block else {
-                    return Err(TCError::bad_request("unsupported Library module"));
-                };
-
-                #[cfg(feature = "wasm")]
-                {
-                    let wasm = compiler
-                        .module(Arc::clone(bytes), compiler.deadline())
-                        .await?;
-
-                    if wasm.identity() != identity || wasm.definition() != definition {
-                        return Err(TCError::internal(
-                            "embedded WASM definition does not match manifest.json",
-                        ));
-                    }
-
-                    Ok(Self::new(
-                        storage,
-                        identity.clone(),
-                        analysis.requirements,
-                        LibraryRuntime::wasm(analysis.members, wasm)?,
-                    ))
+        let runtime = match module {
+            None => LibraryRuntime::Json(members.clone()),
+            #[cfg(feature = "wasm")]
+            Some(wasm) => {
+                if wasm.identity() != identity || wasm.members() != members {
+                    return Err(TCError::internal(
+                        "embedded WASM definition does not match manifest.json",
+                    ));
                 }
 
-                #[cfg(not(feature = "wasm"))]
-                {
-                    let _ = (compiler, bytes);
-                    Err(TCError::new(
-                        tc_error::ErrorKind::NotImplemented,
-                        "this host does not support WASM Libraries",
-                    ))
-                }
+                LibraryRuntime::Wasm(Box::new(wasm))
             }
-        }
+            #[cfg(not(feature = "wasm"))]
+            Some(_) => {
+                let _ = compiler;
+                return Err(TCError::new(
+                    tc_error::ErrorKind::NotImplemented,
+                    "this host does not support WASM Libraries",
+                ));
+            }
+        };
+
+        Ok(Self::new(storage, identity.clone(), runtime))
     }
 }
 
-impl Transact for Library {
-    async fn commit(&self, txn_id: TxnId) -> TCResult<()> {
-        self.storage.commit(txn_id).await.map_err(TCError::from)
-    }
-
-    async fn rollback(&self, txn_id: &TxnId) -> TCResult<()> {
-        self.storage.rollback(*txn_id).await.map_err(TCError::from)
-    }
-
-    async fn finalize(&self, txn_id: &TxnId) -> TCResult<()> {
-        self.storage.finalize(*txn_id).await.map_err(TCError::from)
-    }
-}
+crate::cluster::transact_storage!(Library);
 
 impl crate::cluster::DirItem for Library {
-    fn identity(&self) -> &Link {
-        &self.identity
+    type Definition = (LibraryRuntime, Option<Arc<[u8]>>);
+
+    fn parse_definition(_identity: &Link, definition: Scalar) -> TCResult<Self::Definition> {
+        Ok((LibraryRuntime::Json(super::members(definition)?), None))
     }
 
-    fn bind(&self, txn: &crate::TxnHandle) -> crate::TxnHandle {
-        txn.for_application(Arc::clone(&self.scope))
+    fn matches(&self, (runtime, _): &Self::Definition) -> bool {
+        self.runtime.hash() == runtime.hash()
+    }
+
+    #[cfg(feature = "http-client")]
+    fn immutable_digest(&self) -> Option<[u8; 32]> {
+        Some(self.runtime.hash())
+    }
+
+    fn replication(identity: &Link, (runtime, bytes): &Self::Definition) -> (Scalar, crate::State) {
+        match bytes {
+            Some(bytes) => (
+                Scalar::default(),
+                tc_value::Value::from(Arc::clone(bytes)).into(),
+            ),
+            None => (
+                tc_value::Value::from(identity.clone()).into(),
+                Scalar::Map(runtime.members().clone()).into(),
+            ),
+        }
+    }
+
+    async fn create(
+        txn: &crate::TxnHandle,
+        storage: txfs::Dir<TxnId, ApplicationBlock>,
+        identity: Link,
+        (runtime, module): Self::Definition,
+    ) -> TCResult<Self> {
+        let txn_id = txn.id();
+        if let Some(bytes) = module {
+            storage
+                .create_file(
+                    txn_id,
+                    MODULE.parse().expect("module file name"),
+                    ApplicationBlock::Module(bytes),
+                )
+                .await?;
+        }
+
+        storage
+            .create_file(
+                txn_id,
+                MANIFEST.parse().expect("manifest file name"),
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
+                    identity.clone(),
+                    Scalar::Map(runtime.members().clone()),
+                ))),
+            )
+            .await?;
+
+        Ok(Self::new(storage, identity, runtime))
+    }
+
+    fn scope(&self) -> &Arc<crate::txn::DependencyScope> {
+        &self.scope
     }
 }
 
-impl crate::cluster::AsyncHash for Library {
+impl crate::cluster::Resource for Library {
     async fn hash(&self, _txn: &crate::TxnHandle) -> TCResult<[u8; 32]> {
         Ok(self.runtime.hash())
     }
@@ -369,11 +300,13 @@ impl Route<crate::State> for Library {
         }
 
         #[cfg(feature = "wasm")]
-        if let LibraryRuntime::Wasm { module, .. } = &self.runtime {
+        if let LibraryRuntime::Wasm(module) = &self.runtime {
             return module.route(path);
         }
 
-        crate::ir::route_member(&self.identity, self.runtime.members(), path)
+        let (name, suffix) = path.split_first()?;
+        let member = self.runtime.members().get(name.as_str())?;
+        crate::ir::route_member(self.scope.identity(), member, suffix)
     }
 }
 
@@ -385,7 +318,7 @@ impl<'a> Handler<'a, crate::State> for &'a Library {
         Some(Box::new(move |_txn, _key| {
             Box::pin(async move {
                 #[cfg(feature = "wasm")]
-                if matches!(self.runtime, LibraryRuntime::Wasm { .. }) {
+                if matches!(self.runtime, LibraryRuntime::Wasm(_)) {
                     let module: tc_ir::Id = MODULE.parse().expect("module file name");
                     let block = self
                         .storage

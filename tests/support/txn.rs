@@ -1,30 +1,30 @@
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::{
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use tc_collection::StorageContext;
 use tc_ir::{NetworkTime, TxnId};
 use umask::Mode;
 
+use super::token::Authority;
 use super::*;
-use crate::Claim;
-use crate::auth::{Actor, RjwtTokenVerifier, SignedToken, Token, TokenVerifier};
+use crate::{
+    Claim,
+    auth::{Actor, RjwtTokenVerifier, SignedToken, Token},
+};
 
 impl TxnHandle {
     pub(crate) fn claimed_paths(&self) -> std::collections::BTreeSet<pathlink::PathBuf> {
-        self.protocol_snapshot()
-            .map(|claims| claims.leaders.keys().cloned().collect())
+        self.test_authority()
+            .map(|claims| claims.claimed_paths())
             .unwrap_or_default()
     }
 }
 
 pub(crate) async fn test_txn(host_id: &str) -> TxnHandle {
     let kernel = test_kernel(host_id).await;
-    kernel.test_txn().await
-}
-
-async fn test_txn_with_workspace(host_id: &str, workspace: crate::Workspace) -> TxnHandle {
-    let kernel = test_kernel_with(host_id, std::time::Duration::from_secs(3), workspace).await;
     kernel.test_txn().await
 }
 
@@ -73,24 +73,18 @@ pub(crate) async fn test_kernel_with_limits(
         .expect("test application roots");
 
     let resources = crate::HostResources::new(limits).unwrap();
-    let config = TxnConfig::new(authority.clone(), workspace.clone(), resources.clone());
-    let verifier = server::test_verifier(&config);
     let actors = crate::auth::KeyringActorResolver::default();
-    let bootstrap = std::sync::Arc::new(
-        crate::replication::ReplicationIssuer::local(&authority, actors.clone())
-            .expect("test replication issuer"),
-    );
 
     crate::Kernel::new(
         crate::HostServices {
             application_roots,
-            replication: std::sync::Arc::new(crate::replication::LocalClusterGateway),
-            rpc: std::sync::Arc::new(crate::gateway::LocalRpcGateway),
+            gateway: std::sync::Arc::new(crate::LocalGateway),
+            local_origins: Vec::new(),
             resources,
             protocol: authority,
-            verifier,
+            auth_policy: None,
             actors,
-            bootstrap,
+            psk_keys: Vec::new(),
             bootstrap_required: false,
         },
         workspace,
@@ -124,38 +118,15 @@ fn current_txn_id(nonce: u16) -> TxnId {
 }
 
 #[tokio::test]
-async fn a_bound_transaction_deadline_can_only_be_restricted() {
-    let txn = test_txn("deadline-restriction").await;
-    let original = txn.deadline();
-    let later = crate::Deadline::after(Duration::from_secs(60));
-    let unchanged = txn.restrict_deadline(later);
-    assert_eq!(unchanged.deadline().instant(), original.instant());
+async fn binding_inherits_the_transport_deadline() {
+    let kernel = test_kernel("deadline-restriction").await;
+    let deadline = crate::Deadline::after(Duration::from_secs(1));
+    let request = kernel
+        .begin_request_at(deadline, tc_ir::Method::Get, "/state", None)
+        .await
+        .unwrap();
 
-    let earlier = crate::Deadline::after(Duration::from_millis(1));
-    let restricted = txn.restrict_deadline(earlier);
-    assert_eq!(restricted.deadline().instant(), earlier.instant());
-}
-
-#[tokio::test]
-async fn workspace_subcontexts_preserve_transaction_identity() {
-    let workspace = test_workspace("subcontexts");
-    let txn = test_txn_with_workspace("workspace-test", workspace).await;
-    let named = txn
-        .subcontext("state")
-        .subcontext("collection")
-        .subcontext("btree");
-    let temporary = txn.subcontext_unique();
-    assert_eq!(named.id(), txn.id());
-    assert_eq!(temporary.id(), txn.id());
-    let named = named.context().await.expect("named context");
-    let temporary = temporary.context().await.expect("temporary context");
-    let mut named = named.write().await;
-    named
-        .get_or_create_dir("named-only".to_string())
-        .expect("named child");
-    drop(named);
-    let temporary = temporary.read().await;
-    assert!(temporary.get_dir("named-only").is_none());
+    assert_eq!(request.txn().deadline().instant(), deadline.instant());
 }
 
 #[tokio::test]
@@ -175,7 +146,8 @@ async fn cluster_claims_are_request_local_and_deterministic() {
     )
     .await;
     let txn = kernel.test_txn().await;
-    assert!(txn.raw_token().is_none(), "allocation must be ownerless");
+    assert!(!txn.has_claims(), "allocation must be ownerless");
+
     kernel
         .test_libraries()
         .claim(&txn)
@@ -191,10 +163,9 @@ async fn cluster_claims_are_request_local_and_deterministic() {
         .claim(&txn)
         .await
         .expect("idempotent claim");
-    assert!(
-        txn.raw_token().is_some(),
-        "first cluster must claim ownership"
-    );
+
+    assert!(txn.has_claims(), "first cluster must claim ownership");
+
     let resources = txn
         .claimed_paths()
         .into_iter()
@@ -217,19 +188,20 @@ async fn cluster_claims_are_request_local_and_deterministic() {
 #[tokio::test]
 async fn workspace_cleanup_removes_every_transaction_child_together() {
     let workspace = test_workspace("cleanup");
-    let ttl = std::time::Duration::from_millis(10);
-    let kernel = test_kernel_with("workspace-cleanup-test", ttl, workspace.clone()).await;
+    // Allow durable ID publication to finish before the transaction expires.
+    let kernel = test_kernel_with(
+        "workspace-cleanup-test",
+        Duration::from_secs(1),
+        workspace.clone(),
+    )
+    .await;
+
     let txn = kernel.test_txn().await;
-    txn.subcontext("state")
-        .subcontext("collection")
-        .subcontext("btree")
-        .context()
-        .await
-        .expect("named context");
-    txn.subcontext_unique()
-        .context()
-        .await
-        .expect("temporary context");
+    assert!(!workspace.has_transaction(txn.id()).await.unwrap());
+    let first = txn.create_dir().await.unwrap();
+    let second = txn.clone().create_dir().await.unwrap();
+    assert_ne!(first.read().await.path(), second.read().await.path());
+
     assert!(
         workspace
             .has_transaction(txn.id())
@@ -241,9 +213,9 @@ async fn workspace_cleanup_removes_every_transaction_child_together() {
     let server = kernel.test_txn_server();
     assert!(server.contains(&txn_id));
     drop(txn);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while server.contains(&txn_id) {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -288,8 +260,8 @@ fn claim(path: &str) -> Claim {
     )
 }
 
-fn snapshot_error(txn_id: TxnId, token: &SignedToken) -> tc_error::TCError {
-    match crate::txn::protocol_snapshot(txn_id, token) {
+fn authority_error(txn_id: TxnId, token: &SignedToken) -> tc_error::TCError {
+    match Authority::parse(txn_id, Arc::new(token.clone())) {
         Ok(_) => panic!("invalid protocol claims must fail"),
         Err(error) => error,
     }
@@ -300,19 +272,16 @@ async fn mints_host_signed_bearer_token_for_unauthenticated_txn() {
     let kernel = test_kernel("test-host").await;
     let server = kernel.test_txn_server();
     let handle = kernel.test_txn().await;
-    assert!(handle.raw_token().is_none(), "allocation must be ownerless");
+    assert!(!handle.has_claims(), "allocation must be ownerless");
+
     kernel
         .test_libraries()
         .claim(&handle)
         .await
         .expect("first cluster claims transaction ownership");
-    let bearer = handle
-        .raw_token()
-        .expect("the first cluster must mint a protocol bearer token");
-    let txn_link =
-        pathlink::Link::from_str(&crate::uri::transaction_path(handle.id())).expect("txn link");
-    assert!(handle.has_claim(&txn_link, umask::USER_EXEC));
-    assert!(!handle.has_claim(&txn_link, umask::USER_WRITE));
+
+    let bearer = handle.test_bearer();
+    assert!(!handle.is_locked());
     let keyring = crate::auth::KeyringActorResolver::default();
     keyring
         .insert(
@@ -325,20 +294,20 @@ async fn mints_host_signed_bearer_token_for_unauthenticated_txn() {
         .expect("unique protocol actor");
     let verifier = RjwtTokenVerifier::new(std::sync::Arc::new(keyring));
     let ctx = verifier
-        .verify(bearer.to_string())
+        .verify(bearer)
         .await
         .expect("host-signed protocol token verifies");
-    let snapshot = crate::txn::protocol_snapshot(
+
+    let claims = Authority::parse(
         handle.id(),
-        ctx.signed()
-            .map(Arc::as_ref)
-            .expect("verified signed token"),
+        Arc::clone(ctx.signed().expect("verified signed token")),
     )
     .expect("protocol claims");
+
     assert_eq!(
-        snapshot.owner,
-        Some((
-            server.protocol_authority().host().to_string(),
+        claims.owner.as_deref(),
+        Some(&(
+            server.protocol_authority().host().clone(),
             server.protocol_authority().actor_id().to_string(),
         ))
     );
@@ -350,7 +319,7 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
     let owner = kernel.test_txn().await;
     assert!(
         owner
-            .lock_coordinator(TransactionOutcome::Rollback, true)
+            .lock_coordinator(TransactionOutcome::Rollback)
             .unwrap()
             .is_none()
     );
@@ -363,7 +332,7 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
     kernel.test_libraries().claim(&successful).await.unwrap();
     assert!(
         successful
-            .lock_coordinator(TransactionOutcome::Commit, true)
+            .lock_coordinator(TransactionOutcome::Commit)
             .unwrap()
             .is_some(),
         "successful owner execution can commit without a separate mutation flag"
@@ -375,7 +344,10 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
     let token = signed_claim_chain(
         &actor,
         [
-            claim(&crate::uri::transaction_path(participant.id())),
+            Claim::new(
+                crate::uri::transaction_path(participant.id()).into(),
+                umask::USER_EXEC,
+            ),
             Claim::new(resource.clone().into(), umask::USER_EXEC),
         ],
     );
@@ -383,7 +355,7 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
     let participant = participant.with_signed_token(token).unwrap();
     assert!(
         participant
-            .lock_coordinator(TransactionOutcome::Rollback, true)
+            .lock_coordinator(TransactionOutcome::Rollback)
             .unwrap()
             .is_none(),
         "a participant must report the error to its owner"
@@ -393,7 +365,7 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
 
     assert_eq!(
         owner
-            .lock_coordinator(TransactionOutcome::Rollback, true)
+            .lock_coordinator(TransactionOutcome::Rollback)
             .unwrap(),
         Some(resource)
     );
@@ -401,11 +373,110 @@ async fn automatic_rollback_requires_ownership_but_not_successful_mutation() {
     assert!(owner.is_locked());
     assert!(
         owner
-            .lock_coordinator(TransactionOutcome::Rollback, true)
+            .lock_coordinator(TransactionOutcome::Rollback)
             .unwrap()
             .is_none(),
         "automatic failure handling must not repeat a decision"
     );
+
+    kernel.shutdown().await;
+}
+
+#[test]
+fn dependency_permissions_are_scoped_to_an_exact_application_and_method() {
+    use tc_error::ErrorKind;
+    use tc_ir::{Method, OpRef, Scalar, Subject, TCRef};
+
+    let members = [
+        "/lib/test/math/1.0.0/add",
+        "/lib/test/math/1.0.1",
+        "https://example.com/lib/test/math/1.0.0",
+        "/state/scalar/number",
+    ]
+    .map(|path| {
+        Scalar::from(TCRef::Op(OpRef::Get((
+            Subject::Link(path.parse().unwrap()),
+            Scalar::default(),
+        ))))
+    });
+
+    let scope = DependencyScope::new("/service/test/app/1.0.0".parse().unwrap(), &members);
+    let authorize = |path: &str, method| scope.authorize(&path.parse().unwrap(), method, None);
+    for (target, identity) in [
+        ("/lib/test/math/1.0.0", "/lib/test/math/1.0.0"),
+        ("/lib/test/math/1.0.0/op/2.0.0", "/lib/test/math/1.0.0"),
+        (
+            "https://example.com/lib/test/math/1.0.0/add",
+            "https://example.com/lib/test/math/1.0.0",
+        ),
+    ] {
+        assert_eq!(authorize(target, Method::Get).unwrap(), identity);
+        assert_eq!(
+            authorize(target, Method::Post).unwrap_err().code(),
+            ErrorKind::Unauthorized
+        );
+    }
+
+    for path in [
+        "/lib/test/math/1.0.0-beta/add",
+        "/lib/test/math/1.0.2",
+        "https://example.org/lib/test/math/1.0.0",
+    ] {
+        assert_eq!(
+            authorize(path, Method::Get).unwrap_err().code(),
+            ErrorKind::Unauthorized
+        );
+    }
+
+    assert_eq!(
+        authorize("/state/scalar/number", Method::Get)
+            .unwrap_err()
+            .code(),
+        ErrorKind::BadRequest
+    );
+
+    assert_eq!(
+        authorize("/lib/test/math/1.0.0", Method::Delete)
+            .unwrap_err()
+            .code(),
+        ErrorKind::BadRequest
+    );
+}
+
+#[tokio::test]
+async fn only_the_local_auth_context_is_an_application_host_dependency() {
+    use tc_state::Gateway;
+
+    let kernel = test_kernel("host-dependency").await;
+    let scope = DependencyScope::new("/lib/test/app/1.0.0".parse().unwrap(), []);
+    let caller = kernel.test_txn().await.with_claims(vec![]);
+    let txn = caller
+        .clone()
+        .for_application(Arc::new(scope), tc_ir::Method::Post);
+
+    let get = |path: &str| txn.get(path.parse().unwrap(), tc_ir::Scalar::default());
+    assert!(matches!(
+        get("/host/auth/context").await,
+        Ok(crate::State::Map(_))
+    ));
+
+    for path in ["/host", "/host/auth/context/extra", "/host/metrics"] {
+        assert_eq!(
+            get(path).await.unwrap_err().code(),
+            tc_error::ErrorKind::NotFound
+        );
+    }
+
+    for path in [
+        "https://example.com/host/auth/context",
+        "https://example.com/lib/test/app/1.0.0/read",
+        "/lib/test/app/1.0.0-beta/read",
+    ] {
+        assert_eq!(
+            get(path).await.unwrap_err().code(),
+            tc_error::ErrorKind::Unauthorized
+        );
+    }
 
     kernel.shutdown().await;
 }
@@ -420,34 +491,34 @@ async fn read_only_scope_is_signed_and_branch_local() {
     kernel.test_libraries().claim(&owner).await.unwrap();
     owner.check_write().unwrap();
 
-    let read = owner.read_only();
+    let read = owner.clone().read_only();
     assert_eq!(
         read.check_write().unwrap_err().code(),
         tc_error::ErrorKind::Unauthorized
     );
 
     let branch = read
+        .branch()
         .grant_claim(Claim::new(
             TARGET.into(),
             umask::USER_READ | umask::USER_WRITE,
         ))
-        .await
         .unwrap();
 
-    let snapshot = branch.protocol_snapshot().unwrap();
-    assert!(snapshot.read_only);
+    let claims = branch.test_authority().unwrap();
+    assert!(claims.read_only);
     assert!(
-        !snapshot.leaders.contains_key(Link::from(TARGET).path()),
+        claims.leader(Link::from(TARGET).path()).is_none(),
         "delegated permission does not select the destination leader"
     );
 
-    assert!(!owner.protocol_snapshot().unwrap().read_only);
+    assert!(!owner.test_authority().unwrap().read_only);
     assert!(
-        !owner
-            .protocol_snapshot()
+        owner
+            .test_authority()
             .unwrap()
-            .leaders
-            .contains_key(Link::from(TARGET).path())
+            .leader(Link::from(TARGET).path())
+            .is_none()
     );
 
     owner.check_write().unwrap();
@@ -458,7 +529,7 @@ async fn read_only_scope_is_signed_and_branch_local() {
 
     let peer = Actor::new("read-only-peer".into(), rjwt::AlgKind::Falcon512).unwrap();
     let txn = Claim::new(
-        crate::uri::transaction_path(owner.id()).parse().unwrap(),
+        crate::uri::transaction_path(owner.id()).into(),
         umask::USER_EXEC,
     );
 
@@ -489,7 +560,7 @@ async fn read_only_scope_is_signed_and_branch_local() {
 
     assert!(
         inbound
-            .lock_coordinator(TransactionOutcome::Commit, true)
+            .lock_coordinator(TransactionOutcome::Commit)
             .unwrap()
             .is_none()
     );
@@ -498,8 +569,31 @@ async fn read_only_scope_is_signed_and_branch_local() {
 }
 
 #[tokio::test]
+async fn a_leaf_decision_needs_no_additional_ancestry() {
+    let mut limits = crate::HostLimits::default();
+    limits.execution.max_execution_depth = 1;
+    let kernel =
+        test_kernel_with_limits("leaf-decision", test_workspace("leaf-decision"), limits).await;
+
+    let txn = kernel.test_txn().await;
+    let root = kernel.test_libraries();
+    let leaf = kernel.test_classes();
+    let (caller, call) = root.enter(&txn).await.unwrap();
+    drop(leaf.enter(&txn.branch()).await.unwrap());
+    caller
+        .test_record_dependency(&leaf.path().clone().into())
+        .unwrap();
+
+    drop(call);
+
+    txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
+    root.decide(&txn, TransactionOutcome::Commit).await.unwrap();
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn decision_ancestry_is_outcome_bound_and_branch_local() {
-    use pathlink::{Link, PathBuf, PathLabel, path_label};
+    use pathlink::{PathBuf, PathLabel, path_label};
 
     const FIRST: PathLabel = path_label(&["service", "test", "first", "1.0.0"]);
     const SECOND: PathLabel = path_label(&["service", "test", "second", "1.0.0"]);
@@ -507,19 +601,14 @@ async fn decision_ancestry_is_outcome_bound_and_branch_local() {
     let owner = kernel.test_txn().await;
     kernel.test_libraries().claim(&owner).await.unwrap();
     let coordinator = owner
-        .lock_coordinator(TransactionOutcome::Commit, true)
+        .lock_coordinator(TransactionOutcome::Commit)
         .unwrap()
         .unwrap();
 
-    assert!(owner.protocol_snapshot().unwrap().visited.is_empty());
-    assert_eq!(
-        owner.protocol_snapshot().unwrap().decision,
-        Some(TransactionOutcome::Commit)
-    );
-
+    assert_eq!(owner.decision(), Some(TransactionOutcome::Commit));
     assert_eq!(
         owner
-            .lock_coordinator(TransactionOutcome::Rollback, false)
+            .lock_coordinator(TransactionOutcome::Rollback)
             .unwrap_err()
             .code(),
         tc_error::ErrorKind::Conflict
@@ -540,68 +629,16 @@ async fn decision_ancestry_is_outcome_bound_and_branch_local() {
         .unwrap();
 
     let authority = kernel.test_txn_server().protocol_authority();
-    let coordinator_entry = (
-        authority.host().to_string(),
-        authority.actor_id().to_string(),
-        coordinator.clone(),
-    );
+    let principal = (authority.host().clone(), authority.actor_id().to_string());
 
     for branch in [&root, &first, &sibling] {
-        assert!(
-            branch
-                .protocol_snapshot()
-                .unwrap()
-                .visited
-                .contains(&coordinator_entry)
-        );
+        assert!(branch.decision_visited(&coordinator, &principal));
     }
 
-    let first_entry = (
-        authority.host().to_string(),
-        authority.actor_id().to_string(),
-        Link::from(FIRST).path().clone(),
-    );
-
-    let second_entry = (
-        authority.host().to_string(),
-        authority.actor_id().to_string(),
-        Link::from(SECOND).path().clone(),
-    );
-
-    assert!(
-        first
-            .protocol_snapshot()
-            .unwrap()
-            .visited
-            .contains(&first_entry)
-    );
-
-    assert!(
-        !first
-            .protocol_snapshot()
-            .unwrap()
-            .visited
-            .contains(&second_entry)
-    );
-
-    assert!(
-        sibling
-            .protocol_snapshot()
-            .unwrap()
-            .visited
-            .contains(&second_entry)
-    );
-
-    assert!(
-        !sibling
-            .protocol_snapshot()
-            .unwrap()
-            .visited
-            .contains(&first_entry)
-    );
-
-    assert_eq!(first.protocol_snapshot().unwrap().visited.len(), 2);
-    assert_eq!(sibling.protocol_snapshot().unwrap().visited.len(), 2);
+    assert!(first.decision_visited(&first_path, &principal));
+    assert!(!first.decision_visited(&second_path, &principal));
+    assert!(sibling.decision_visited(&second_path, &principal));
+    assert!(!sibling.decision_visited(&first_path, &principal));
 
     assert_eq!(
         first
@@ -623,26 +660,21 @@ async fn decision_ancestry_is_outcome_bound_and_branch_local() {
         .decision_branch(&second_path, TransactionOutcome::Commit)
         .unwrap();
 
-    assert_eq!(child.protocol_snapshot().unwrap().visited.len(), 3);
-    assert_eq!(first.protocol_snapshot().unwrap().visited.len(), 2);
-    assert_eq!(sibling.protocol_snapshot().unwrap().visited.len(), 2);
-    assert_eq!(root.protocol_snapshot().unwrap().visited.len(), 1);
-    assert!(owner.protocol_snapshot().unwrap().visited.is_empty());
+    assert!(child.decision_visited(&second_path, &principal));
+    assert!(!first.decision_visited(&second_path, &principal));
+    assert!(!owner.decision_visited(&coordinator, &principal));
 
     let rollback = kernel.test_txn().await;
     kernel.test_libraries().claim(&rollback).await.unwrap();
     rollback
-        .lock_coordinator(TransactionOutcome::Rollback, false)
+        .lock_coordinator(TransactionOutcome::Rollback)
         .unwrap()
         .unwrap();
 
-    let claims = rollback.protocol_snapshot().unwrap();
-    assert!(claims.locked);
-    assert!(claims.visited.is_empty());
-    assert_eq!(claims.decision, Some(TransactionOutcome::Rollback));
+    assert_eq!(rollback.decision(), Some(TransactionOutcome::Rollback));
     assert_eq!(
         rollback
-            .lock_coordinator(TransactionOutcome::Commit, false)
+            .lock_coordinator(TransactionOutcome::Commit)
             .unwrap_err()
             .code(),
         tc_error::ErrorKind::Conflict
@@ -659,17 +691,21 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
     const SECOND: PathLabel = path_label(&["service", "test", "second", "1.0.0"]);
     let txn_id = current_txn_id(12);
     let actor = Actor::new("decision-authority".into(), rjwt::AlgKind::Falcon512).unwrap();
-    let owner = claim(&crate::uri::transaction_path(txn_id));
+    let owner = Claim::new(
+        crate::uri::transaction_path(txn_id).into(),
+        umask::USER_EXEC,
+    );
+
     let read = Claim::new(owner.link.clone(), umask::USER_READ);
     for early in [read.clone(), Claim::new(FIRST.into(), umask::USER_EXEC)] {
         let out_of_order = signed_claim_chain(&actor, [early.clone(), owner.clone()]);
         assert_eq!(
-            snapshot_error(txn_id, &out_of_order).code(),
+            authority_error(txn_id, &out_of_order).code(),
             tc_error::ErrorKind::BadRequest
         );
 
         let in_order = signed_claim_chain(&actor, [owner.clone(), early]);
-        assert!(crate::txn::protocol_snapshot(txn_id, &in_order).is_ok());
+        assert!(Authority::parse(txn_id, Arc::new(in_order)).is_ok());
     }
 
     let lock = Claim::new(owner.link.clone(), umask::USER_WRITE);
@@ -711,7 +747,7 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
 
     for (name, suffix, expected) in cases {
         let token = signed_claim_chain(&actor, prefix.clone().into_iter().chain(suffix));
-        assert_eq!(snapshot_error(txn_id, &token).code(), expected, "{name}");
+        assert_eq!(authority_error(txn_id, &token).code(), expected, "{name}");
     }
 
     let token = signed_claim_chain(&actor, prefix);
@@ -728,7 +764,7 @@ fn malformed_read_scopes_and_decision_ancestry_are_rejected() {
         .unwrap();
 
     assert_eq!(
-        snapshot_error(txn_id, &ambiguous).code(),
+        authority_error(txn_id, &ambiguous).code(),
         tc_error::ErrorKind::BadRequest
     );
 }
@@ -740,10 +776,14 @@ async fn preserves_an_append_only_claim_chain() {
     let actor = Actor::new("actor-a".to_string(), rjwt::AlgKind::Falcon512)
         .expect("generate Falcon-512 actor");
 
-    let txn_claim = claim(&crate::uri::transaction_path(txn_id));
+    let txn_claim = Claim::new(
+        crate::uri::transaction_path(txn_id).into(),
+        umask::USER_EXEC,
+    );
+
     let signed = signed_claim_chain(&actor, [txn_claim.clone(), claim("/lib/auth")]);
     let updated = handle.with_signed_token(signed).expect("token accepted");
-    assert!(updated.has_claim(&txn_claim.link, txn_claim.mask));
+    assert!(updated.has_claims());
     handle
         .with_signed_token(signed_claim_chain(
             &actor,
@@ -762,14 +802,18 @@ async fn coordinator_is_the_first_claimed_resource_not_the_first_sorted_path() {
     let signed = signed_claim_chain(
         &actor,
         [
-            claim(&crate::uri::transaction_path(txn_id)),
+            Claim::new(
+                crate::uri::transaction_path(txn_id).into(),
+                umask::USER_EXEC,
+            ),
             claim("/service/z/1.0.0"),
             claim("/class/a/1.0.0"),
         ],
     );
-    let snapshot = crate::txn::protocol_snapshot(txn_id, &signed).expect("protocol snapshot");
+
+    let claims = Authority::parse(txn_id, Arc::new(signed)).expect("transaction authority");
     assert_eq!(
-        snapshot.coordinator.expect("coordinator").to_string(),
+        claims.coordinator.expect("coordinator").to_string(),
         "/service/z/1.0.0"
     );
 }
@@ -780,10 +824,14 @@ async fn rejects_ambiguous_owners_and_conflicting_leaders() {
     let actor =
         Actor::new("actor-a".to_string(), rjwt::AlgKind::Falcon512).expect("generate actor");
 
-    let txn = claim(&crate::uri::transaction_path(txn_id));
+    let txn = Claim::new(
+        crate::uri::transaction_path(txn_id).into(),
+        umask::USER_EXEC,
+    );
+
     let duplicate_owner = signed_claim_chain(&actor, [txn.clone(), txn.clone()]);
     assert!(
-        snapshot_error(txn_id, &duplicate_owner)
+        authority_error(txn_id, &duplicate_owner)
             .message()
             .contains("multiple transaction owners")
     );
@@ -805,7 +853,7 @@ async fn rejects_ambiguous_owners_and_conflicting_leaders() {
 
     let ambiguous = actor.sign_token(token).expect("sign ambiguous claims");
     assert!(
-        snapshot_error(txn_id, &ambiguous)
+        authority_error(txn_id, &ambiguous)
             .message()
             .contains("ambiguous")
     );
@@ -823,7 +871,7 @@ async fn rejects_ambiguous_owners_and_conflicting_leaders() {
         )
         .expect("append conflicting leader");
     assert_eq!(
-        snapshot_error(txn_id, &conflicting).code(),
+        authority_error(txn_id, &conflicting).code(),
         tc_error::ErrorKind::Conflict
     );
 }
@@ -870,8 +918,7 @@ async fn rejects_signed_token_for_different_transaction_id() {
         Duration::from_secs(30),
         actor.id().clone(),
         crate::auth::wire_claim(Claim::new(
-            pathlink::Link::from_str(&crate::uri::transaction_path(other_txn_id))
-                .expect("other txn claim"),
+            pathlink::Link::from(crate::uri::transaction_path(other_txn_id)),
             umask::USER_EXEC,
         )),
     )
@@ -977,8 +1024,8 @@ fn txn_token(txn_id: TxnId, host: &str, actor: &str, component: &str) -> crate::
     let host_link: pathlink::Link = format!("http://{host}")
         .parse()
         .expect("test transaction host");
-    let txn_link =
-        pathlink::Link::from_str(&crate::uri::transaction_path(txn_id)).expect("transaction claim");
+
+    let txn_link = pathlink::Link::from(crate::uri::transaction_path(txn_id));
     let component_link = pathlink::Link::from_str(component).expect("component claim");
     let now = SystemTime::now();
     let signed = signer

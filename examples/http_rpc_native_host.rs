@@ -60,22 +60,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application_roots = storage.application_roots(data_dir).await?;
     let workspace = storage.workspace(workspace)?;
 
-    let verifier = tinychain::auth::RjwtTokenVerifier::new(std::sync::Arc::new(keyring.clone()));
     let protocol = tinychain::ProtocolAuthority::new(host_link, actor);
-    let bootstrap = std::sync::Arc::new(tinychain::replication::ReplicationIssuer::local(
-        &protocol,
-        keyring.clone(),
-    )?);
     let limits = HostLimits::default();
     let services = tinychain::HostServices {
         application_roots,
-        replication: std::sync::Arc::new(tinychain::replication::LocalClusterGateway),
-        rpc: std::sync::Arc::new(tinychain::LocalRpcGateway),
+        gateway: std::sync::Arc::new(tinychain::LocalGateway),
+        local_origins: vec![format!("http://{addr}").parse()?],
         resources: tinychain::HostResources::new(limits)?,
         protocol,
-        verifier: std::sync::Arc::new(verifier),
+        auth_policy: None,
         actors: keyring,
-        bootstrap,
+        psk_keys: Vec::new(),
         bootstrap_required: false,
     };
 

@@ -1,5 +1,7 @@
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use pathlink::Link;
 
@@ -19,32 +21,17 @@ impl Claim {
     }
 }
 
-use futures::future::{BoxFuture, FutureExt};
-
 pub fn bearer_token(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
     let token = token.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+    (scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && !token.contains([',', ' ', '\t']))
+    .then_some(token)
 }
 
-/// A kernel-owned verifier which maps an `Authorization: Bearer ...` token to a stable owner
-/// identity used to pin transaction ownership.
-///
-/// The trait keeps transaction semantics in the kernel so protocol adapters can remain thin.
-pub trait TokenVerifier: Send + Sync + 'static {
-    fn verify(&self, bearer_token: String) -> BoxFuture<'static, tc_error::TCResult<AuthContext>>;
-
-    fn grant(
-        &self,
-        _token: AuthContext,
-        _claim: Claim,
-    ) -> BoxFuture<'static, tc_error::TCResult<AuthContext>> {
-        futures::future::ready(Err(tc_error::TCError::unauthorized(
-            "claim escalation is not supported",
-        )))
-        .boxed()
-    }
-}
+/// Additional host restrictions on cryptographically verified claims.
+pub type AuthPolicy = Box<dyn Fn(&AuthContext) -> tc_error::TCResult<()> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct AuthClaimContext {
@@ -104,6 +91,7 @@ impl AuthContext {
             .collect()
     }
 
+    #[cfg(any(feature = "http-client", test))]
     pub(crate) fn signed(&self) -> Option<&Arc<SignedToken>> {
         self.signed.as_ref()
     }
@@ -118,11 +106,12 @@ impl AuthContext {
 mod test_context;
 
 mod rjwt_token {
-    use std::collections::{BTreeMap, HashMap};
-    use std::sync::Arc;
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::Arc,
+    };
 
     use async_trait::async_trait;
-    use futures::FutureExt;
     use parking_lot::RwLock;
     use pathlink::{Link, PathBuf};
     use rjwt::{
@@ -130,19 +119,12 @@ mod rjwt_token {
         Token as RjwtToken, VerifyingKey,
     };
 
-    use crate::auth::{AuthContext, Claim, TokenVerifier};
+    use crate::auth::{AuthContext, Claim};
 
     pub(crate) type WireClaims = BTreeMap<PathBuf, u32>;
 
-    pub fn claims_from_wire(claims: WireClaims) -> Vec<Claim> {
-        claims
-            .into_iter()
-            .map(|(path, mask)| Claim::new(Link::from(path), mask.into()))
-            .collect()
-    }
-
     pub fn wire_claim(claim: Claim) -> WireClaims {
-        BTreeMap::from([(claim.link.path().clone(), claim.mask.into())])
+        BTreeMap::from([(claim.link.into_path(), claim.mask.into())])
     }
 
     pub type SignedToken = RjwtSignedToken<Link, String, WireClaims>;
@@ -166,30 +148,22 @@ mod rjwt_token {
             if directory
                 .keys
                 .get(&actor_id)
-                .is_some_and(|known| known.to_bytes() != key.to_bytes())
+                .is_some_and(|known| known.alg() != key.alg() || known.to_bytes() != key.to_bytes())
             {
                 return Err(tc_error::TCError::conflict(format!(
                     "actor {actor_id} has conflicting public keys"
                 )));
             }
-            directory.keys.insert(actor_id.clone(), key);
-            directory.actors.insert((host, actor_id), actor);
+
+            // Membership is per resource. A verified actor may already be
+            // needed by other resources, configured trust, or a live decision.
+            directory.keys.entry(actor_id.clone()).or_insert(key);
+            directory.actors.entry((host, actor_id)).or_insert(actor);
             Ok(())
         }
 
         pub fn public_key(&self, actor_id: &str) -> Option<VerifyingKey> {
             self.0.read().keys.get(actor_id).cloned()
-        }
-
-        pub(crate) fn public_key_state(&self, actor_id: &str) -> tc_error::TCResult<crate::State> {
-            use base64::Engine as _;
-
-            let key = self
-                .public_key(actor_id)
-                .ok_or_else(|| tc_error::TCError::not_found(actor_id))?;
-            Ok(crate::State::from(tc_value::Value::from(
-                base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-            )))
         }
     }
 
@@ -226,6 +200,29 @@ mod rjwt_token {
         pub fn new(resolver: Arc<dyn ActorResolver>) -> Self {
             Self { resolver }
         }
+
+        pub async fn verify(&self, bearer_token: String) -> tc_error::TCResult<AuthContext> {
+            let signed = Resolve::verify(self, bearer_token, std::time::SystemTime::now())
+                .await
+                .map_err(|_| tc_error::TCError::unauthorized("invalid bearer token"))?;
+
+            let (host, actor, _) = signed
+                .claims()
+                .iter()
+                .next()
+                .ok_or_else(|| tc_error::TCError::unauthorized("bearer token has no owner"))?;
+
+            let mut ctx = AuthContext::new(format!("{host}::{actor}"));
+            for (host, actor, claims) in signed.claims().iter() {
+                for (path, mask) in claims {
+                    let claim = Claim::new(Link::from(path.clone()), (*mask).into());
+                    ctx = ctx.with_claim(host.to_string(), actor.clone(), claim);
+                }
+            }
+
+            ctx.signed = Some(Arc::new(signed));
+            Ok(ctx)
+        }
     }
 
     impl Resolve for RjwtTokenVerifier {
@@ -250,67 +247,10 @@ mod rjwt_token {
             }
         }
     }
-
-    impl TokenVerifier for RjwtTokenVerifier {
-        fn verify(
-            &self,
-            bearer_token: String,
-        ) -> futures::future::BoxFuture<'static, tc_error::TCResult<AuthContext>> {
-            let this = self.clone();
-            async move {
-                let signed =
-                    Resolve::verify(&this, bearer_token.clone(), std::time::SystemTime::now())
-                        .await
-                        .map_err(|_| tc_error::TCError::unauthorized("invalid bearer token"))?;
-
-                let mut claims = signed.claims().iter();
-                let (owner_host, owner_actor_id, owner_claims) = claims
-                    .next()
-                    .ok_or_else(|| tc_error::TCError::unauthorized("bearer token has no owner"))?;
-
-                let owner_id = format!("{owner_host}::{}", owner_actor_id.clone());
-                let mut ctx = AuthContext::new(owner_id);
-                ctx.signed = Some(Arc::new(signed.clone()));
-
-                for claim in claims_from_wire(owner_claims.clone()) {
-                    ctx = ctx.with_claim(owner_host.to_string(), owner_actor_id.clone(), claim);
-                }
-
-                for (host, actor_id, claims) in claims {
-                    for claim in claims_from_wire(claims.clone()) {
-                        ctx = ctx.with_claim(host.to_string(), actor_id.clone(), claim);
-                    }
-                }
-
-                Ok(ctx)
-            }
-            .boxed()
-        }
-
-        fn grant(
-            &self,
-            token: AuthContext,
-            claim: Claim,
-        ) -> futures::future::BoxFuture<'static, tc_error::TCResult<AuthContext>> {
-            let required_link = claim.link.clone();
-            let required_mode = claim.mask;
-            let allowed = token
-                .claims
-                .iter()
-                .any(|existing| existing.claim.allows(&required_link, required_mode));
-
-            futures::future::ready(if allowed {
-                Ok(token)
-            } else {
-                Err(tc_error::TCError::unauthorized("claim is not authorized"))
-            })
-            .boxed()
-        }
-    }
 }
 
 pub(crate) use rjwt_token::WireClaims;
 pub use rjwt_token::{
     Actor, ActorResolver as RjwtActorResolver, KeyringActorResolver, RjwtTokenVerifier,
-    SignedToken, Token, claims_from_wire, verifying_key_from_bytes, wire_claim,
+    SignedToken, Token, verifying_key_from_bytes, wire_claim,
 };

@@ -10,29 +10,19 @@ pub(super) fn encrypt_with_key(
     let cipher = Aes256GcmSiv::new(key);
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
-    let encrypted = encrypt(&cipher, &nonce, plaintext)?;
+    let encrypted = cipher
+        .encrypt(&Nonce::from(nonce), plaintext)
+        .map_err(|_| TCError::internal("unable to encrypt replication message"))?;
+
     Ok((nonce.to_vec(), encrypted))
 }
 
 pub(super) fn decrypt(cipher: &Aes256GcmSiv, nonce: &[u8], ciphertext: &[u8]) -> TCResult<Vec<u8>> {
-    let nonce = decode_nonce(nonce)?;
+    let nonce: [u8; 12] = nonce
+        .try_into()
+        .map_err(|_| TCError::bad_request("invalid nonce length"))?;
+
     cipher
-        .decrypt(&nonce, ciphertext)
+        .decrypt(&Nonce::from(nonce), ciphertext)
         .map_err(|_| TCError::bad_request("unable to decrypt replication message"))
-}
-
-fn encrypt(cipher: &Aes256GcmSiv, nonce: &[u8], plaintext: &[u8]) -> TCResult<Vec<u8>> {
-    let nonce: [u8; 12] = nonce
-        .try_into()
-        .map_err(|_| TCError::bad_request("invalid nonce length"))?;
-    cipher
-        .encrypt(&Nonce::from(nonce), plaintext)
-        .map_err(|_| TCError::internal("unable to encrypt replication message"))
-}
-
-fn decode_nonce(nonce: &[u8]) -> TCResult<Nonce> {
-    let nonce: [u8; 12] = nonce
-        .try_into()
-        .map_err(|_| TCError::bad_request("invalid nonce length"))?;
-    Ok(nonce.into())
 }

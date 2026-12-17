@@ -3,20 +3,19 @@ use std::io;
 use bytes::Bytes;
 use destream::de;
 use futures::stream;
-use pathlink::{Link, PathSegment};
+use pathlink::{Link, PathBuf};
 use tc_error::{TCError, TCResult};
-use tc_ir::Scalar;
+use tc_ir::{Map, Scalar};
 
 pub(super) struct WasmEntry {
     pub(super) identity: Link,
-    pub(super) definition: Scalar,
+    pub(super) members: Map<Scalar>,
     pub(super) routes: Vec<RouteBinding>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct RouteBinding {
-    pub(crate) path: Vec<PathSegment>,
-    pub(crate) export: String,
+pub(super) struct RouteBinding {
+    pub(super) path: PathBuf,
+    pub(super) export: String,
 }
 
 impl de::FromStream for RouteBinding {
@@ -27,6 +26,7 @@ impl de::FromStream for RouteBinding {
         decoder: &mut D,
     ) -> Result<Self, D::Error> {
         struct BindingVisitor;
+
         impl de::Visitor for BindingVisitor {
             type Value = RouteBinding;
 
@@ -42,26 +42,36 @@ impl de::FromStream for RouteBinding {
                 let mut export = None;
                 while let Some(key) = map.next_key::<String>(()).await? {
                     match key.as_str() {
-                        "path" => path = Some(map.next_value::<String>(()).await?),
-                        "export" => export = Some(map.next_value(()).await?),
-                        _ => return Err(de::Error::custom(format!("unknown route field {key}"))),
+                        "path" if path.is_none() => {
+                            path = Some(map.next_value::<String>(()).await?)
+                        }
+                        "export" if export.is_none() => export = Some(map.next_value(()).await?),
+                        _ => {
+                            return Err(de::Error::custom(format!(
+                                "unknown or duplicate route field {key}"
+                            )));
+                        }
                     }
                 }
+
                 let path: Link = path
                     .ok_or_else(|| de::Error::custom("missing route path"))?
                     .parse()
                     .map_err(de::Error::custom)?;
+
                 if path.host().is_some() || path.path().is_empty() {
                     return Err(de::Error::custom(
                         "a WASM route must be a local nonempty path",
                     ));
                 }
+
                 Ok(RouteBinding {
-                    path: path.path().to_vec(),
+                    path: path.into_path(),
                     export: export.ok_or_else(|| de::Error::custom("missing route export"))?,
                 })
             }
         }
+
         decoder.decode_map(BindingVisitor).await
     }
 }
@@ -74,6 +84,7 @@ impl de::FromStream for WasmEntry {
         decoder: &mut D,
     ) -> Result<Self, D::Error> {
         struct EntryVisitor;
+
         impl de::Visitor for EntryVisitor {
             type Value = WasmEntry;
 
@@ -89,24 +100,48 @@ impl de::FromStream for WasmEntry {
                 let mut routes = None;
                 while let Some(key) = map.next_key::<String>(()).await? {
                     match key.as_str() {
-                        "definition" => {
-                            let crate::literal::Definition(identity, value) =
-                                map.next_value(()).await?;
-                            definition = Some((identity, value));
+                        "definition" if definition.is_none() => {
+                            definition = Some(map.next_value(()).await?)
                         }
-                        "routes" => routes = Some(map.next_value(()).await?),
-                        _ => return Err(de::Error::custom(format!("unknown WASM field {key}"))),
+                        "routes" if routes.is_none() => routes = Some(map.next_value(()).await?),
+                        _ => {
+                            return Err(de::Error::custom(format!(
+                                "unknown or duplicate WASM field {key}"
+                            )));
+                        }
                     }
                 }
-                let (identity, definition) =
+
+                let crate::Definition(identity, definition) =
                     definition.ok_or_else(|| de::Error::custom("missing Library definition"))?;
+
+                let members = crate::library::members(definition).map_err(de::Error::custom)?;
+                let mut routes: Vec<RouteBinding> =
+                    routes.ok_or_else(|| de::Error::custom("missing routes"))?;
+
+                // The same order indexes the bound functions after a guest restart.
+                routes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                if routes.windows(2).any(|pair| pair[0].path == pair[1].path) {
+                    return Err(de::Error::custom("duplicate WASM route"));
+                }
+
+                if routes
+                    .iter()
+                    .any(|route| crate::ir::member(&members, &route.path).is_none())
+                {
+                    return Err(de::Error::custom(
+                        "WASM route has no embedded Library member",
+                    ));
+                }
+
                 Ok(WasmEntry {
                     identity,
-                    definition,
-                    routes: routes.ok_or_else(|| de::Error::custom("missing routes"))?,
+                    members,
+                    routes,
                 })
             }
         }
+
         decoder.decode_map(EntryVisitor).await
     }
 }

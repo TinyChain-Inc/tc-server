@@ -14,12 +14,12 @@ fn parses_full_transaction_id_with_trace() {
     let txn_id = TxnId::from_parts(NetworkTime::from_nanos(now), 3).with_trace([4; 32]);
     assert_eq!(
         split_path_and_txn_id(&format!("{LIBRARY}?txn_id={txn_id}")).unwrap(),
-        (LIBRARY.to_string(), Some(txn_id))
+        (LIBRARY.to_string().as_str(), Some(txn_id))
     );
 
     assert_eq!(
         split_path_and_txn_id(&LIBRARY.to_string()).unwrap(),
-        (LIBRARY.to_string(), None)
+        (LIBRARY.to_string().as_str(), None)
     );
 }
 

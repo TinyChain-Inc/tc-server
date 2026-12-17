@@ -1,57 +1,120 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use pathlink::{Link, PathSegment};
 use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::{Handler, Scalar, ScalarRoutes, Transact, TxnId};
+use tc_ir::{Handler, Id, Map, Scalar, Transact, TxnId};
+use tc_state::NativeRoutes;
+use tc_value::Value;
 
-use super::Method;
-use super::types::KernelTarget;
-use crate::txn::TxnServer;
+use super::{Method, request::KernelTarget};
+use crate::{
+    auth::{AuthContext, AuthPolicy, RjwtTokenVerifier},
+    replication::Replica,
+    txn::TxnServer,
+};
 
 type Root<T> = crate::cluster::Cluster<crate::cluster::Dir<T>>;
 
-#[path = "resolver.rs"]
-mod resolver;
+/// Inputs for opening the host's storage and constructing its native services.
+pub struct KernelOptions<'a> {
+    pub data_dir: &'a Path,
+    pub workspace: &'a Path,
+    pub host_id: &'a Id,
+    pub limits: crate::HostLimits,
+    pub actors: crate::auth::KeyringActorResolver,
+    pub gateway: Arc<dyn crate::gateway::RpcGateway>,
+    /// Exact HTTP origins served by this host.
+    pub local_origins: Vec<pathlink::Host>,
+    pub psk_keys: &'a [String],
+    /// Require a successful seed bootstrap before reporting readiness.
+    pub bootstrap_required: bool,
+}
 
 pub struct HostServices {
     pub application_roots: crate::storage::ApplicationRoots,
-    pub replication: Arc<dyn crate::replication::ClusterGateway>,
-    pub rpc: Arc<dyn crate::gateway::RpcGateway>,
+    pub gateway: Arc<dyn crate::gateway::RpcGateway>,
+    pub local_origins: Vec<pathlink::Host>,
     pub resources: crate::HostResources,
     pub protocol: crate::ProtocolAuthority,
-    pub verifier: Arc<dyn crate::auth::TokenVerifier>,
+    pub auth_policy: Option<AuthPolicy>,
     pub actors: crate::auth::KeyringActorResolver,
-    pub bootstrap: Arc<crate::replication::ReplicationIssuer>,
+    pub psk_keys: Vec<aes_gcm_siv::Key<aes_gcm_siv::Aes256GcmSiv>>,
     pub bootstrap_required: bool,
 }
 
 pub(crate) struct KernelInner {
-    libraries: Root<crate::library::Library>,
-    classes: Root<crate::class::Class>,
-    services: Root<crate::service::Service>,
+    libraries: Arc<Root<crate::library::Library>>,
+    classes: Arc<Root<crate::class::Class>>,
+    services: Arc<Root<crate::service::Service>>,
     #[cfg(feature = "wasm")]
     compiler: crate::library::compiler::Compiler,
-    rpc: Arc<dyn crate::gateway::RpcGateway>,
-    state: ScalarRoutes<crate::State>,
-    resources: crate::HostResources,
+    gateway: Arc<dyn crate::gateway::RpcGateway>,
+    local_origins: Vec<pathlink::Host>,
+    state: NativeRoutes<crate::TxnHandle>,
+    #[cfg(feature = "http-server")]
     actors: crate::auth::KeyringActorResolver,
-    bootstrap: Arc<crate::replication::ReplicationIssuer>,
+    verifier: RjwtTokenVerifier,
+    auth_policy: Option<AuthPolicy>,
+    bootstrap: crate::replication::ReplicationIssuer,
+}
+
+macro_rules! with_root {
+    ($kernel:expr, $target:expr, $root:ident $(, $namespace:ident)? => $operation:expr) => {
+        match $target.path().first().map(PathSegment::as_str) {
+            Some("lib") => {
+                let $root = &$kernel.libraries;
+                $(let $namespace = &crate::library::Root::new(
+                    $root,
+                    #[cfg(feature = "wasm")]
+                    &$kernel.compiler,
+                );)?
+                $operation
+            }
+            Some("class") => {
+                let $root = &$kernel.classes;
+                $(let $namespace = &crate::cluster::Install::new($root);)?
+                $operation
+            }
+            Some("service") => {
+                let $root = &$kernel.services;
+                $(let $namespace = &crate::cluster::Install::new($root);)?
+                $operation
+            }
+            _ => Err(TCError::not_found($target.to_string())),
+        }
+    };
 }
 
 impl KernelInner {
-    async fn load(txn_id: TxnId, services: HostServices) -> TCResult<Self> {
+    async fn load(
+        services: HostServices,
+        workspace: crate::Workspace,
+    ) -> TCResult<(Self, TxnServer, TxnId)> {
         let HostServices {
             application_roots: roots,
             protocol,
-            replication,
-            rpc,
+            gateway,
+            local_origins,
             resources,
             actors,
-            bootstrap,
+            auth_policy,
+            psk_keys,
             ..
         } = services;
+
         let protocol = Arc::new(protocol);
+        let bootstrap = crate::replication::ReplicationIssuer::new(
+            Arc::clone(&protocol),
+            psk_keys,
+            actors.clone(),
+        )?;
+
+        let config =
+            crate::txn::TxnConfig::new(Arc::clone(&protocol), workspace, resources.clone());
+
+        let txn_server = TxnServer::load(config).await?;
+        let txn_id = txn_server.allocate_bootstrap().await?;
         let (class_root, library_root, service_root) = roots.into_parts();
         let path = |root: &str| std::iter::once(root.parse().expect("application root")).collect();
         let compiler = crate::library::compiler::Compiler::new(&resources)?;
@@ -63,7 +126,7 @@ impl KernelInner {
                 path("class"),
                 "class",
                 Arc::clone(&protocol),
-                Arc::clone(&replication),
+                gateway.clone(),
                 crate::class::Class::load,
             ),
             Root::<crate::library::Library>::load(
@@ -72,7 +135,7 @@ impl KernelInner {
                 path("lib"),
                 "lib",
                 Arc::clone(&protocol),
-                Arc::clone(&replication),
+                gateway.clone(),
                 move |txn_id, storage| {
                     crate::library::Library::load(library_compiler.clone(), txn_id, storage)
                 },
@@ -83,7 +146,7 @@ impl KernelInner {
                 path("service"),
                 "service",
                 Arc::clone(&protocol),
-                Arc::clone(&replication),
+                gateway.clone(),
                 {
                     let capacity = resources.limits().execution.max_op_invocations;
                     move |id, storage| crate::service::Service::load(id, storage, capacity)
@@ -94,31 +157,50 @@ impl KernelInner {
         let loaded_classes = classes.state().items(txn_id).await?;
         let definitions = loaded_classes
             .iter()
-            .map(|class| (class.identity().clone(), class.definition().as_ref()))
+            .map(|class| {
+                let definition = class.state().definition().as_ref();
+                (definition.identity().clone(), definition)
+            })
             .collect::<std::collections::BTreeMap<_, _>>();
 
         tc_state::validate_classes(&definitions, definitions.keys().cloned())
             .map_err(|error| TCError::bad_request(error.to_string()))?;
 
-        Ok(Self {
+        let inner = Self {
             libraries,
             classes,
             services,
             #[cfg(feature = "wasm")]
             compiler,
-            rpc,
-            state: ScalarRoutes::default(),
-            resources,
+            gateway,
+            local_origins,
+            state: NativeRoutes::default(),
+            verifier: RjwtTokenVerifier::new(Arc::new(actors.clone())),
+            #[cfg(feature = "http-server")]
             actors,
+            auth_policy,
             bootstrap,
-        })
+        };
+
+        Ok((inner, txn_server, txn_id))
     }
 
-    pub(crate) fn register_peer_identity(
-        &self,
-        replica: &crate::replication::Replica,
-    ) -> TCResult<()> {
+    pub(crate) fn register_peer_identity(&self, replica: &Replica) -> TCResult<()> {
         self.bootstrap.register_peer_identity(replica)
+    }
+
+    pub(crate) fn check_auth_policy(&self, auth: &AuthContext) -> TCResult<()> {
+        if let Some(policy) = &self.auth_policy {
+            policy(auth)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn verify_bearer(&self, bearer: String) -> TCResult<AuthContext> {
+        let auth = self.verifier.verify(bearer).await?;
+        self.check_auth_policy(&auth)?;
+        Ok(auth)
     }
 
     async fn bootstrap(
@@ -126,92 +208,50 @@ impl KernelInner {
         txn: &crate::TxnHandle,
         state: crate::State,
     ) -> TCResult<crate::State> {
-        let tc_state::State::Tuple(payload) = state else {
-            return Err(TCError::bad_request(
-                "GET /host requires an encrypted nonce and ciphertext",
-            ));
-        };
+        let value = Value::opt_cast_from(state)
+            .ok_or_else(|| TCError::bad_request("expected an encrypted bootstrap message"))?;
 
-        let [nonce, ciphertext]: [crate::State; 2] = payload.try_into().map_err(|_| {
-            TCError::bad_request("GET /host requires an encrypted nonce and ciphertext")
-        })?;
-
-        let bytes = |state| match tc_value::Value::opt_cast_from(state) {
-            Some(tc_value::Value::Bytes(bytes)) => Ok(bytes),
-            _ => Err(TCError::bad_request(
-                "GET /host encrypted message fields must be bytes",
-            )),
-        };
-
-        let nonce = bytes(nonce)?;
-        let ciphertext = bytes(ciphertext)?;
-        let (resource, key, token, peer) = self
+        let (nonce, ciphertext) = crate::replication::encrypted_fields(value)?;
+        let (resource, key, peer, auth) = self
             .bootstrap
             .open_request(txn.id(), &nonce, &ciphertext)
             .await?;
 
-        let txn = txn.adopt_claims(&token).await?;
-        let claims = txn.protocol_snapshot().expect("verified bootstrap owner");
-        if claims.owner != Some((peer.host, peer.actor_id))
-            || claims.locked
-            || !claims.leaders.is_empty()
-            || txn
-                .auth_context()
-                .expect("verified bootstrap token")
-                .claims
-                .len()
-                != 1
-        {
-            return Err(TCError::unauthorized(
-                "bootstrap requires the joining host's ownership claim",
-            ));
-        }
+        let txn = txn.adopt_claims(&peer, None, auth)?;
+        let hash = with_root!(self, resource, root => root.clone()
+            .exact_hash(&txn, &resource.path()[1..]).await)?;
 
-        let hash = match resource.path().first().map(PathSegment::as_str) {
-            Some("class") => {
-                self.classes
-                    .clone()
-                    .lookup(&txn, &resource.path()[1..])
-                    .await?
-                    .exact_hash(&txn)
-                    .await?
-            }
-            Some("lib") => {
-                self.libraries
-                    .clone()
-                    .lookup(&txn, &resource.path()[1..])
-                    .await?
-                    .exact_hash(&txn)
-                    .await?
-            }
-            Some("service") => {
-                self.services
-                    .clone()
-                    .lookup(&txn, &resource.path()[1..])
-                    .await?
-                    .exact_hash(&txn)
-                    .await?
-            }
-            _ => {
-                return Err(TCError::bad_request(
-                    "bootstrap must name an application Cluster",
-                ));
-            }
+        txn.with_bearer(async |token| self.bootstrap.seal_response(token, hash, &key).await)
+            .await
+            .map(|(nonce, ciphertext)| crate::replication::encrypted_body(nonce, ciphertext).into())
+    }
+
+    pub(crate) fn rpc(&self) -> &dyn crate::gateway::RpcGateway {
+        self.gateway.as_ref()
+    }
+
+    pub(crate) fn route_locally(&self, target: &mut Link) -> bool {
+        let Some(host) = target.host() else {
+            return true;
         };
 
-        self.bootstrap
-            .seal_response(
-                txn.raw_token().expect("claimed bootstrap resource"),
-                hash,
-                &key,
-            )
-            .await
-            .map(|(nonce, ciphertext)| {
-                crate::State::from(vec![
-                    crate::State::from(tc_value::Value::from(nonce)),
-                    crate::State::from(tc_value::Value::from(ciphertext)),
-                ])
+        let port = |host: &pathlink::Host| {
+            host.port().unwrap_or(match host.protocol() {
+                pathlink::Protocol::HTTP => 80,
+                pathlink::Protocol::HTTPS => 443,
             })
+        };
+
+        if self.local_origins.iter().any(|origin| {
+            origin.address() == host.address()
+                && origin.protocol() == host.protocol()
+                && port(origin) == port(host)
+        }) {
+            *target = target.path().clone().into();
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) async fn dispatch(
@@ -220,80 +260,40 @@ impl KernelInner {
         target: &Link,
         method: Method,
         body: Option<crate::State>,
-    ) -> TCResult<Option<crate::State>> {
-        txn.check_request()?;
-        match target.path().first().map(PathSegment::as_str) {
-            Some("lib") => {
-                self.libraries
-                    .clone()
-                    .dispatch(
-                        txn,
-                        target,
-                        method,
-                        body,
-                        crate::library::Root::new(
-                            &self.libraries,
-                            #[cfg(feature = "wasm")]
-                            &self.compiler,
-                        ),
-                    )
-                    .await
-            }
-            Some("class") => {
-                self.classes
-                    .clone()
-                    .dispatch(txn, target, method, body, crate::class::Root(&self.classes))
-                    .await
-            }
-            Some("service") => {
-                self.services
-                    .clone()
-                    .dispatch(
-                        txn,
-                        target,
-                        method,
-                        body,
-                        crate::service::Root(&self.services),
-                    )
-                    .await
-            }
-            _ => Err(TCError::not_found(target.to_string())),
-        }
+    ) -> TCResult<crate::State> {
+        txn.check_active()?;
+        with_root!(self, target, root, namespace => root.clone()
+            .dispatch(txn, target, method, body, namespace).await)
         .map_err(|error| txn.storage_error(error))
     }
 
-    fn metrics(&self) -> crate::State {
-        self.resources.state()
-    }
-
-    fn public_key(&self, actor_id: &str) -> TCResult<crate::State> {
-        self.actors.public_key_state(actor_id)
+    pub(crate) async fn decide(
+        &self,
+        txn: &crate::TxnHandle,
+        target: &Link,
+        outcome: crate::TransactionOutcome,
+    ) -> TCResult<()> {
+        with_root!(self, target, root => root.clone()
+            .decide_exact(txn, &target.path()[1..], outcome).await)
     }
 
     pub(crate) async fn resolve_class(
         &self,
         txn: &crate::TxnHandle,
         identity: &Link,
-    ) -> TCResult<crate::cluster::Cluster<crate::class::Class>> {
-        crate::uri::validate_identity(identity, "class")?;
-        self.classes
-            .clone()
-            .lookup(txn, &identity.path()[1..])
-            .await?
-            .exact_item()?
-            .ok_or_else(|| TCError::not_found(identity.to_string()))
-    }
+    ) -> TCResult<(Arc<tc_state::ClassDef>, Arc<crate::txn::DependencyScope>)> {
+        use crate::cluster::DirItem;
 
-    async fn dispatch_state(
-        &self,
-        txn: &crate::TxnHandle,
-        target: &[PathSegment],
-        method: Method,
-        body: Option<crate::State>,
-    ) -> TCResult<Option<crate::State>> {
-        let handler =
-            tc_ir::Route::route(&self.state, target).ok_or_else(|| TCError::not_found("/state"))?;
-        invoke_handler(handler, txn, method, body).await.map(Some)
+        let path = crate::uri::validate_identity(identity, "class")?;
+        let class = self
+            .classes
+            .clone()
+            .lookup_item(txn, path)
+            .await?
+            .ok_or_else(|| TCError::not_found(identity.to_string()))?;
+
+        let class = class.state();
+        Ok((Arc::clone(class.definition()), Arc::clone(class.scope())))
     }
 
     async fn finalize(&self, cutoff: &TxnId) -> TCResult<()> {
@@ -308,10 +308,73 @@ pub struct Kernel {
     txn_server: TxnServer,
     drain: std::sync::Arc<super::drain::Drain>,
     inner: std::sync::Arc<super::KernelInner>,
-    bootstrap_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bootstrap_ready: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "http-client")]
+    bootstrap_slot: Arc<tokio::sync::Semaphore>,
 }
 
 impl Kernel {
+    /// Open the native host once for either a network listener or an embedder.
+    pub async fn open(
+        options: KernelOptions<'_>,
+        auth_policy: Option<AuthPolicy>,
+    ) -> TCResult<Self> {
+        let keys = crate::replication::parse_psk_keys(options.psk_keys)?;
+        let resources = crate::HostResources::new(options.limits)?;
+
+        let storage = crate::HostStorage::new(&resources.limits().storage);
+        let workspace = storage.workspace(options.workspace)?;
+        let application_roots = storage.application_roots(options.data_dir).await?;
+        let protocol = workspace
+            .load_or_create_protocol_authority(options.host_id, crate::uri::HOST_ROOT.parse()?)
+            .await?;
+
+        let services = HostServices {
+            application_roots,
+            gateway: options.gateway,
+            local_origins: options.local_origins,
+            resources,
+            protocol,
+            auth_policy,
+            actors: options.actors,
+            psk_keys: keys,
+            bootstrap_required: options.bootstrap_required,
+        };
+
+        Self::new(services, workspace).await
+    }
+
+    /// Recover a host from prepared services and start transaction expiry.
+    pub async fn new(services: HostServices, workspace: crate::Workspace) -> TCResult<Self> {
+        let bootstrap_ready = !services.bootstrap_required;
+        let (inner, txn_server, bootstrap_txn) = KernelInner::load(services, workspace).await?;
+        let kernel = Self {
+            txn_server,
+            drain: std::sync::Arc::new(super::drain::Drain::new()),
+            inner: Arc::new(inner),
+            #[cfg(feature = "http-client")]
+            bootstrap_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            bootstrap_ready: Arc::new(std::sync::atomic::AtomicBool::new(bootstrap_ready)),
+        };
+
+        let server = &kernel.txn_server;
+        let inner = &kernel.inner;
+        let bind = |id| server.bind_recovery(id, Arc::clone(inner));
+        inner.services.recover(bootstrap_txn, bind).await?;
+
+        kernel.txn_server.finish_recovery().await?;
+
+        let finalizer = std::sync::Arc::clone(&kernel.inner);
+        kernel
+            .txn_server
+            .start_expiry(&tokio::runtime::Handle::current(), move |cutoff| {
+                let finalizer = std::sync::Arc::clone(&finalizer);
+                async move { finalizer.finalize(&cutoff).await }
+            });
+
+        Ok(kernel)
+    }
+
     /// Permanently withdraw readiness and reject new request admission.
     pub fn begin_shutdown(&self) {
         self.drain.begin(|| self.deadline());
@@ -329,6 +392,7 @@ impl Kernel {
     /// Concurrent calls and a replacement waiter after cancellation are supported.
     pub async fn shutdown(&self) {
         self.begin_shutdown();
+        self.txn_server.revoke_results();
         self.drain.wait().await;
         self.txn_server.stop_expiry().await;
     }
@@ -344,55 +408,54 @@ impl Kernel {
         seed: &str,
         self_endpoint: String,
     ) -> TCResult<std::collections::BTreeSet<String>> {
-        let _request = self.drain.admit()?;
-        // Startup is gated by bootstrap_required until a seed succeeds. Later
-        // discovery candidates may be stale; failure must not erase that success.
-        // Transaction storage readiness is checked independently by is_ready.
-        let identity = self.inner.bootstrap.self_identity(self_endpoint)?;
-        let mut peers = self.inner.classes.bootstrap(self, seed, &identity).await?;
-        peers.extend(
-            self.inner
-                .libraries
-                .bootstrap(self, seed, &identity)
-                .await?,
-        );
-        peers.extend(self.inner.services.bootstrap(self, seed, &identity).await?);
+        let attempt = self.admit_bootstrap(seed, self_endpoint).await?;
+        let mut peers = self.inner.classes.bootstrap(&attempt).await?;
+        peers.extend(self.inner.libraries.bootstrap(&attempt).await?);
+        peers.extend(self.inner.services.bootstrap(&attempt).await?);
         self.bootstrap_ready
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(peers)
     }
 
     #[cfg(feature = "http-client")]
-    pub(crate) async fn bootstrap_probe(
+    async fn admit_bootstrap(
         &self,
         seed: &str,
-        resource: &pathlink::Link,
-        identity: &crate::replication::Replica,
-    ) -> TCResult<(
-        Box<crate::BoundRequest>,
-        crate::TxnHandle,
-        crate::cluster::BootstrapSession,
-    )> {
-        let request = self
-            .begin_request(Method::Get, &resource.to_string(), true, None)
+        endpoint: String,
+    ) -> TCResult<Arc<crate::cluster::Bootstrap>> {
+        // A seed can call back with a signed decision. Never occupy the inbound
+        // capacity needed to receive it, even on a host with a single request slot.
+        let slot = self
+            .deadline()
+            .wait(Arc::clone(&self.bootstrap_slot).acquire_owned())
+            .await?
+            .expect("bootstrap semaphore remains open");
+
+        let request = self.drain.admit()?;
+        let identity = self.inner.bootstrap.self_identity(endpoint)?;
+        Ok(Arc::new(crate::cluster::Bootstrap::new(
+            self.clone(),
+            seed,
+            identity,
+            slot,
+            request,
+        )))
+    }
+
+    #[cfg(feature = "http-client")]
+    pub(crate) async fn bootstrap_txn(
+        &self,
+        attempt: &Arc<crate::cluster::Bootstrap>,
+    ) -> TCResult<(crate::TxnHandle, Arc<crate::auth::SignedToken>)> {
+        self.drain.check_running()?;
+        let deadline = self.deadline();
+        let txn = self
+            .txn_server
+            .bind_new(None, Arc::clone(&self.inner), deadline, attempt)
             .await?;
 
-        request.txn().claim_owner()?;
-        let session = self
-            .bootstrap_child(seed, request.txn(), resource, identity)
-            .await?;
-
-        let txn = request.txn().adopt_claims(session.token()).await?;
-        let peer = session.replica();
-        if txn.is_locked()
-            || txn.leader(resource.path()) != Some((peer.host.clone(), peer.actor_id.clone()))
-        {
-            return Err(TCError::unauthorized(
-                "bootstrap resource leader does not match its seed",
-            ));
-        }
-
-        Ok((request, txn, session))
+        let owner = txn.claim_owner()?;
+        Ok((txn, owner))
     }
 
     #[cfg(feature = "http-client")]
@@ -401,70 +464,28 @@ impl Kernel {
         seed: &str,
         txn: &crate::TxnHandle,
         resource: &pathlink::Link,
-        identity: &crate::replication::Replica,
-    ) -> TCResult<crate::cluster::BootstrapSession> {
-        crate::replication::bootstrap_seed(seed, txn, resource, identity, &self.inner.bootstrap)
-            .await
-    }
-
-    #[cfg(feature = "http-client")]
-    pub(crate) async fn update_bootstrap_membership(
-        &self,
-        txn: &crate::TxnHandle,
-        target: &pathlink::Link,
-        replica: &crate::replication::Replica,
-        state_hash: &str,
-    ) -> TCResult<()> {
-        let body = crate::State::from(vec![
-            crate::State::from(tc_value::Value::from(replica.endpoint.clone())),
-            crate::cluster::replica_put_state(replica, state_hash.to_string()),
-        ]);
-
-        self.inner
-            .dispatch(txn, target, Method::Put, Some(body))
-            .await?;
-
-        Ok(())
-    }
-
-    #[cfg(feature = "http-client")]
-    pub(crate) async fn reconcile_bootstrap_membership(
-        &self,
-        target: &pathlink::Link,
-        replicas: &[crate::replication::Replica],
-        state_hash: &str,
-    ) -> TCResult<()> {
-        let request = self
-            .begin_request(Method::Put, &target.to_string(), false, None)
-            .await?;
-
-        request.txn().claim_owner()?;
-        let txn = request
-            .txn()
-            .grant_claim(crate::Claim::new(target.clone(), umask::USER_WRITE))
-            .await?;
-
-        for replica in replicas {
-            self.update_bootstrap_membership(&txn, target, replica, state_hash)
-                .await?;
-        }
-
-        self.coordinate(&txn, crate::txn::TransactionOutcome::Commit, false)
-            .await
+        identity: &Replica,
+        owner: &crate::auth::SignedToken,
+    ) -> TCResult<(Replica, AuthContext, [u8; 32])> {
+        crate::replication::bootstrap_seed(
+            seed,
+            txn,
+            resource,
+            identity,
+            owner,
+            &self.inner.bootstrap,
+        )
+        .await
     }
 
     #[cfg(feature = "http-client")]
     pub(crate) async fn install_seed_item(
         &self,
         txn: &crate::TxnHandle,
-        identity: pathlink::Link,
-        value: crate::State,
+        namespace: &Link,
+        identity: Link,
+        value: Scalar,
     ) -> TCResult<()> {
-        let root = identity
-            .path()
-            .first()
-            .ok_or_else(|| TCError::bad_gateway("seed returned an empty application identity"))?;
-        let target = format!("/{root}");
         let authority = self.txn_server.protocol_authority();
         let actor = authority.actor_id().to_string();
         let txn = txn.with_auth_context(crate::auth::AuthContext::new(actor.clone()).with_claim(
@@ -474,120 +495,38 @@ impl Kernel {
         ));
 
         let body = match value {
-            value @ tc_state::State::Scalar(Scalar::Value(tc_value::Value::Bytes(_))) => {
-                let Some(tc_value::Value::Bytes(bytes)) = tc_value::Value::opt_cast_from(value)
-                else {
-                    unreachable!("matched seed module bytes")
-                };
-
-                crate::wasm_installation(bytes)?
-            }
-            value => crate::State::from(vec![
-                crate::State::from(tc_value::Value::from(identity)),
-                value,
-            ]),
+            Scalar::Value(Value::Bytes(bytes)) => crate::wasm_installation(bytes)?,
+            value => crate::Definition(identity, value).into(),
         };
 
-        self.execute(
-            KernelTarget::Application(target.parse().expect("application root")),
-            txn,
-            Method::Put,
-            Some(body),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub(crate) async fn coordinate(
-        &self,
-        txn: &crate::TxnHandle,
-        outcome: crate::txn::TransactionOutcome,
-        automatic: bool,
-    ) -> TCResult<()> {
-        let Some(coordinator) = txn.lock_coordinator(outcome, automatic)? else {
-            return Ok(());
-        };
-
-        let target = pathlink::Link::from(coordinator);
-        let applied = self
-            .inner
-            .dispatch(
-                txn,
-                &target,
-                if outcome.commits() {
-                    Method::Put
-                } else {
-                    Method::Delete
-                },
-                None,
-            )
-            .await?;
-
-        assert!(
-            applied.is_none(),
-            "resource decision returned an ordinary response"
-        );
-
-        Ok(())
-    }
-
-    pub async fn new(services: HostServices, workspace: crate::Workspace) -> TCResult<Self> {
-        let bootstrap_ready = !services.bootstrap_required;
-        let txn = crate::txn::TxnConfig::new(
-            services.protocol.clone(),
-            workspace,
-            services.resources.clone(),
-        );
-        let txn_server = crate::txn::TxnServer::load(txn, services.verifier.clone()).await?;
-        let bootstrap_txn = txn_server.allocate_bootstrap().await?;
-        let inner = std::sync::Arc::new(KernelInner::load(bootstrap_txn, services).await?);
-        let kernel = Self {
-            txn_server,
-            drain: std::sync::Arc::new(super::drain::Drain::new()),
-            inner,
-            bootstrap_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                bootstrap_ready,
-            )),
-        };
-
-        let finalizer = std::sync::Arc::clone(&kernel.inner);
-        for service in kernel.inner.services.state().items(bootstrap_txn).await? {
-            Box::pin(service.recover(&kernel.txn_server, &kernel.inner)).await?;
-        }
-        kernel.txn_server.finish_recovery().await?;
-        kernel
-            .txn_server
-            .start_expiry(&tokio::runtime::Handle::current(), move |cutoff| {
-                let finalizer = std::sync::Arc::clone(&finalizer);
-                async move { finalizer.finalize(&cutoff).await }
-            });
-        Ok(kernel)
+        self.inner
+            .dispatch(&txn, namespace, Method::Put, Some(body))
+            .await
+            .map(drop)
     }
 
     pub(super) async fn execute(
         &self,
-        target: KernelTarget,
+        target: &KernelTarget,
         txn: crate::TxnHandle,
         method: Method,
         body: Option<crate::State>,
-    ) -> TCResult<Option<crate::State>> {
+    ) -> TCResult<crate::State> {
         let txn = if method == Method::Get {
             txn.read_only()
         } else {
             txn
         };
 
-        match &target {
+        match target {
             KernelTarget::Application(application) => {
                 self.inner.dispatch(&txn, application, method, body).await
             }
-            _ if txn.is_locked() => Err(TCError::conflict(
-                "a transaction decision must target an exact transactional resource",
-            )),
-            KernelTarget::State(state_target) => {
-                self.inner
-                    .dispatch_state(&txn, state_target, method, body)
-                    .await
+            KernelTarget::State(path) => {
+                let handler = tc_ir::Route::route(&self.inner.state, path)
+                    .ok_or_else(|| TCError::not_found("/state"))?;
+
+                invoke_handler(handler, &txn, method, body).await
             }
             KernelTarget::AuthContext => {
                 if method != Method::Get {
@@ -597,38 +536,71 @@ impl Kernel {
                     ));
                 }
 
-                crate::host::auth_context(&txn).map(Some)
+                crate::host::auth_context(&txn)
             }
             KernelTarget::Host => {
                 if method != Method::Get {
                     return Err(TCError::method_not_allowed(method, crate::uri::HOST_ROOT));
                 }
                 let body = body.ok_or_else(|| TCError::bad_request("GET /host requires a body"))?;
-                self.inner.bootstrap(&txn, body).await.map(Some)
+                self.inner.bootstrap(&txn, body).await
             }
         }
     }
 
-    pub(crate) fn deadline(&self) -> crate::Deadline {
+    /// Start the host request deadline before reading transport metadata.
+    pub fn deadline(&self) -> crate::Deadline {
         self.txn_server.resources().deadline()
     }
 
-    #[cfg(feature = "http-server")]
-    pub(crate) async fn admit_host_request(
+    pub(crate) async fn admit_body(
         &self,
-    ) -> TCResult<(
-        crate::Deadline,
-        crate::resources::CapacityPermit,
-        tokio_util::task::task_tracker::TaskTrackerToken,
-    )> {
-        let deadline = self.deadline();
-        let request = self.drain.admit()?;
-        let permit = self.txn_server.resources().admit_request(deadline).await?;
-        Ok((deadline, permit, request))
+        installation: Option<pathlink::Label>,
+        exact: Option<usize>,
+        deadline: crate::Deadline,
+    ) -> TCResult<(usize, Option<tokio::sync::OwnedSemaphorePermit>)> {
+        let resources = self.txn_server.resources();
+        let ingress = &resources.limits().ingress;
+        let limit = match installation {
+            None => ingress.request_body_bytes,
+            Some(root) if root == pathlink::label("lib") => ingress
+                .application_body_bytes
+                .min(resources.application_capacity()),
+            Some(_) => crate::literal::MAX_DEFINITION_BYTES.min(resources.application_capacity()),
+        };
+
+        let bytes = exact.unwrap_or(limit);
+        if bytes > limit {
+            return Err(crate::literal::body_too_large(limit));
+        }
+
+        let permit = if installation.is_none() {
+            None
+        } else {
+            Some(resources.admit_application_bytes(bytes, deadline).await?)
+        };
+
+        Ok((bytes, permit))
     }
 
-    #[cfg(feature = "http-server")]
-    pub(crate) fn http_resources(&self) -> &crate::HostResources {
+    /// Hold request capacity and shutdown ownership during projection.
+    #[cfg(any(feature = "http-server", test))]
+    pub(crate) async fn admit_projection(
+        &self,
+        deadline: crate::Deadline,
+    ) -> TCResult<super::ResponsePermit> {
+        let request = self.drain.admit()?;
+        let permit = self.txn_server.resources().admit_request(deadline).await?;
+        Ok(super::ResponsePermit::new(
+            &self.txn_server,
+            None,
+            super::ResponseDeadline::new(Arc::clone(&self.drain), deadline, None),
+            Arc::new((permit, request)),
+        ))
+    }
+
+    #[cfg(any(feature = "http-server", test))]
+    pub(crate) fn resources(&self) -> &crate::HostResources {
         self.txn_server.resources()
     }
 
@@ -640,118 +612,137 @@ impl Kernel {
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn health(&self, method: Method) -> TCResult<crate::State> {
-        if method != Method::Get {
-            return Err(TCError::method_not_allowed(method, crate::uri::HOST_HEALTH));
-        }
+    pub fn health(&self) -> TCResult<Scalar> {
         if !self.is_ready() {
             return Err(TCError::new(
                 tc_error::ErrorKind::Unavailable,
                 "host is not ready",
             ));
         }
-        use tc_ir::{Id, Map};
 
-        Ok(crate::State::from(Map::from_iter([
-            (
-                "status".parse::<Id>().expect("health field"),
-                crate::State::from(tc_value::Value::from("ok")),
-            ),
-            (
-                "resources".parse::<Id>().expect("health field"),
-                self.inner.metrics(),
-            ),
+        let metrics = self.txn_server.resources().metrics();
+        Ok(Scalar::Map(Map::from_iter([
+            (pathlink::label("status").into(), Value::from("ok").into()),
+            (pathlink::label("resources").into(), metrics),
         ])))
     }
 
-    pub fn metrics(&self, method: Method) -> TCResult<crate::State> {
-        (method == Method::Get)
-            .then(|| self.inner.metrics())
-            .ok_or_else(|| TCError::method_not_allowed(method, crate::uri::HOST_METRICS))
+    #[cfg(feature = "http-server")]
+    pub(crate) fn public_key(&self, actor_id: &str) -> TCResult<Scalar> {
+        let key = self
+            .inner
+            .actors
+            .public_key(actor_id)
+            .ok_or_else(|| TCError::not_found(actor_id))?;
+
+        Ok(Value::from(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            key.to_bytes(),
+        ))
+        .into())
     }
 
-    pub fn public_key(&self, method: Method, actor_id: &str) -> TCResult<crate::State> {
-        if method != Method::Get {
-            return Err(TCError::method_not_allowed(
-                method,
-                crate::uri::HOST_PUBLIC_KEY,
-            ));
-        }
-        self.inner.public_key(actor_id)
-    }
-
-    /// Admit and bind a request before application body decoding.
-    ///
-    /// Verifies supplied credentials and establishes the transaction context.
-    /// Resource-specific authorization remains enforced during concrete routing.
-    pub async fn begin_request(
+    /// Admit a request within the remaining transport and host deadlines.
+    pub(crate) async fn begin_request_at(
         &self,
+        deadline: crate::Deadline,
         method: Method,
         raw_path: &str,
-        body_is_none: bool,
         bearer: Option<String>,
-    ) -> TCResult<Box<super::BoundRequest>> {
-        let deadline = self.deadline();
+    ) -> TCResult<Box<super::request::BoundRequest>> {
+        let deadline = crate::Deadline::at(deadline.instant().min(self.deadline().instant()));
+        deadline.check()?;
         let request = self.drain.admit()?;
-        let (path, txn_id) = crate::txn::wire::split_path_and_txn_id(raw_path)?;
+        let (path, txn_id) = crate::uri::split_path_and_txn_id(raw_path)?;
         let link: pathlink::Link = path
             .parse()
             .map_err(|error| TCError::bad_request(format!("invalid request target: {error}")))?;
-        let target = match link.path().first() {
-            Some(_) if crate::uri::application_root(&link).is_some() => {
-                KernelTarget::Application(link)
-            }
-            _ if path == crate::uri::HOST_AUTH_CONTEXT => KernelTarget::AuthContext,
+
+        if link.host().is_some() {
+            return Err(TCError::bad_request(
+                "local requests require a host-relative path",
+            ));
+        }
+
+        let target = match link.path().first().map(|root| root.as_str()) {
+            _ if crate::uri::application_root(&link).is_some() => KernelTarget::Application(link),
+            _ if crate::uri::is_auth_context(&link) => KernelTarget::AuthContext,
             _ if path == crate::uri::HOST_ROOT => KernelTarget::Host,
-            _ if link
-                .path()
-                .first()
-                .is_some_and(|root| root.as_str() == "state") =>
-            {
-                KernelTarget::State(link.path()[1..].into())
-            }
+            Some("state") => KernelTarget::State(link.path()[1..].into()),
             _ => return Err(TCError::not_found(link.to_string())),
         };
-        let permit = self.txn_server.resources().admit_request(deadline).await?;
+
+        let server = &self.txn_server;
+        let resources = server.resources();
+        let (permit, reserve) = if txn_id.is_some()
+            && bearer.is_some()
+            && matches!(target, KernelTarget::Application(_))
+            && matches!(method, Method::Put | Method::Delete)
+        {
+            resources.admit_decision_request(deadline).await?
+        } else {
+            (resources.admit_request(deadline).await?, false)
+        };
+
         let token = match bearer {
             Some(bearer) => Some(
                 deadline
-                    .wait(self.txn_server.verifier().verify(bearer))
+                    .wait(self.inner.verify_bearer(bearer))
                     .await?
                     .map_err(|_| tc_error::TCError::unauthorized("invalid bearer token"))?,
             ),
             None => None,
         };
 
-        let admission = (permit, request);
         let inner = Arc::clone(&self.inner);
-        let server = &self.txn_server;
         let seed = matches!(target, KernelTarget::Host) && token.is_none();
-        let (txn, (permit, request)) = match txn_id {
-            Some(id) if seed => (server.bind_seed(id, inner)?, admission),
-            Some(id) => (server.bind_existing(id, token.as_ref(), inner)?, admission),
+        let (txn, admission) = match txn_id {
+            Some(id) if seed => (
+                server.bind_seed(id, inner, deadline)?,
+                Arc::new((permit, request)),
+            ),
+            Some(id) => {
+                server
+                    .bind_existing(id, token, inner, deadline, async move |locked| {
+                        let permit = if reserve && !locked {
+                            drop(permit);
+                            resources.admit_request(deadline).await?
+                        } else {
+                            permit
+                        };
+
+                        Ok(Arc::new((permit, request)))
+                    })
+                    .await?
+            }
             None if seed => {
                 return Err(TCError::bad_request(
                     "GET /host bootstrap requires the original txn_id",
                 ));
             }
-            None => server.bind_new(token, inner, deadline, admission).await?,
+            None => {
+                let admission = Arc::new((permit, request));
+                (
+                    server.bind_new(token, inner, deadline, &admission).await?,
+                    admission,
+                )
+            }
         };
 
-        let txn = txn.restrict_deadline(deadline);
-        if body_is_none && matches!(method, Method::Put | Method::Delete) && !txn.is_locked() {
-            return Err(TCError::bad_request(
-                "an ordinary PUT or DELETE request requires an explicit body",
-            ));
-        }
+        let deadline = super::ResponseDeadline::new(
+            Arc::clone(&self.drain),
+            txn.deadline(),
+            Some(txn.expiry_deadline()),
+        );
 
-        Ok(Box::new(super::BoundRequest::new(
+        let admission = super::ResponsePermit::new(server, Some(txn.id()), deadline, admission);
+
+        Ok(Box::new(super::request::BoundRequest::new(
             self.clone(),
             method,
             target,
             txn,
-            permit,
-            request,
+            admission,
         )))
     }
 }
@@ -814,11 +805,9 @@ where
 
 #[cfg(test)]
 #[path = "../../tests/support/kernel.rs"]
-mod tests;
+pub(crate) mod tests;
 
 fn scalar_body(body: Option<crate::State>) -> TCResult<Scalar> {
-    use safecast::TryCastFrom;
-
     Scalar::try_cast_from(body.unwrap_or_default(), |_| {
         TCError::bad_request("expected a scalar request")
     })

@@ -1,14 +1,13 @@
-use std::collections::HashMap;
-use std::io::Read;
-use std::str::FromStr;
+use std::{collections::HashMap, io::Read, str::FromStr};
 
 use base64::Engine as _;
-use futures::FutureExt;
 use pathlink::Link;
 use serde::Deserialize;
 use tc_error::{TCError, TCResult};
-use tinychain::auth::{AuthContext, KeyringActorResolver, RjwtTokenVerifier, TokenVerifier};
-use tinychain::replication::normalize_replicated_prefix;
+use tinychain::{
+    auth::{AuthContext, KeyringActorResolver},
+    replication::normalize_replicated_prefix,
+};
 
 use super::config::Config;
 
@@ -23,7 +22,6 @@ pub(crate) struct TrustedInstaller {
     pub(crate) allowed_prefixes: Vec<String>,
 }
 
-#[derive(Clone)]
 pub(crate) struct TrustedInstallerPolicy {
     by_actor: HashMap<(String, String), Vec<String>>,
 }
@@ -64,7 +62,7 @@ impl TrustedInstallerPolicy {
         Ok(policy)
     }
 
-    fn validate_external_context(&self, ctx: &AuthContext) -> TCResult<()> {
+    pub(crate) fn check(&self, ctx: &AuthContext) -> TCResult<()> {
         for claim in &ctx.claims {
             let path = claim.claim.link.to_string();
 
@@ -98,42 +96,6 @@ impl TrustedInstallerPolicy {
         }
 
         Ok(())
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct TrustedInstallerTokenVerifier {
-    inner: RjwtTokenVerifier,
-    policy: TrustedInstallerPolicy,
-}
-
-impl TrustedInstallerTokenVerifier {
-    pub(crate) fn new(inner: RjwtTokenVerifier, policy: TrustedInstallerPolicy) -> Self {
-        Self { inner, policy }
-    }
-}
-
-impl TokenVerifier for TrustedInstallerTokenVerifier {
-    fn verify(
-        &self,
-        bearer_token: String,
-    ) -> futures::future::BoxFuture<'static, TCResult<AuthContext>> {
-        let inner = self.inner.clone();
-        let policy = self.policy.clone();
-        async move {
-            let ctx = inner.verify(bearer_token).await?;
-            policy.validate_external_context(&ctx)?;
-            Ok(ctx)
-        }
-        .boxed()
-    }
-
-    fn grant(
-        &self,
-        token: AuthContext,
-        claim: tinychain::Claim,
-    ) -> futures::future::BoxFuture<'static, TCResult<AuthContext>> {
-        self.inner.grant(token, claim)
     }
 }
 

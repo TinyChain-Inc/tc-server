@@ -2,56 +2,13 @@ use std::sync::Arc;
 
 use pathlink::{Link, PathSegment};
 use tc_error::{TCError, TCResult};
-use tc_ir::{GetHandler, Handler, PostHandler, PutHandler, Route, Transact, TxnId};
+use tc_ir::{Handler, Route, Scalar, TxnId};
 use tc_state::ClassDef;
 
 use crate::storage::ApplicationBlock;
 
 const MANIFEST: &str = "manifest.json";
 
-pub(crate) const MAX_CLASS_BYTES: usize = 1024 * 1024;
-
-pub(crate) struct Root<'a>(pub(crate) &'a crate::cluster::Cluster<crate::cluster::Dir<Class>>);
-
-impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
-    fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key, value| {
-            Box::pin(async move {
-                let (identity, definition) = crate::literal::into_put(key, value)?;
-                self.0
-                    .clone()
-                    .create_item_if_absent(
-                        txn,
-                        &identity,
-                        || {
-                            let class =
-                                ClassDef::from_definition(identity.clone(), definition.clone())
-                                    .map_err(|error| TCError::bad_request(error.to_string()))?;
-
-                            Ok((class, definition))
-                        },
-                        |existing, (class, _)| existing.class.digest() == class.digest(),
-                        |(class, definition)| async {
-                            class.validate_install(txn).await?;
-                            Ok((
-                                (
-                                    tc_ir::Scalar::from(tc_value::Value::from(identity.clone())),
-                                    crate::State::from(definition),
-                                ),
-                                move |storage| Class::create(txn.id(), storage, class),
-                            ))
-                        },
-                    )
-                    .await
-            })
-        }))
-    }
-}
-
-#[derive(Clone)]
 pub(crate) struct Class {
     storage: txfs::Dir<TxnId, ApplicationBlock>,
     class: Arc<ClassDef>,
@@ -59,26 +16,6 @@ pub(crate) struct Class {
 }
 
 impl Class {
-    pub(crate) async fn create(
-        txn_id: TxnId,
-        storage: txfs::Dir<TxnId, ApplicationBlock>,
-        class: ClassDef,
-    ) -> TCResult<Self> {
-        storage
-            .create_file(
-                txn_id,
-                MANIFEST.parse().expect("manifest file name"),
-                ApplicationBlock::Manifest(Box::new(crate::Definition(
-                    class.identity().clone(),
-                    class.definition(),
-                ))),
-            )
-            .await
-            .map_err(TCError::from)?;
-
-        Ok(Self::new(storage, class))
-    }
-
     pub(crate) async fn load(
         txn_id: TxnId,
         storage: txfs::Dir<TxnId, ApplicationBlock>,
@@ -117,10 +54,8 @@ impl Class {
     }
 
     fn new(storage: txfs::Dir<TxnId, ApplicationBlock>, class: ClassDef) -> Self {
-        let scope = crate::txn::DependencyScope::new(
-            class.identity().clone(),
-            crate::ir::application_requirements(class.prototype().values()),
-        );
+        let scope =
+            crate::txn::DependencyScope::new(class.identity().clone(), class.prototype().values());
 
         Self {
             storage,
@@ -129,41 +64,71 @@ impl Class {
         }
     }
 
-    pub(crate) fn scope(&self) -> Arc<crate::txn::DependencyScope> {
-        Arc::clone(&self.scope)
-    }
-
-    pub(crate) fn identity(&self) -> &Link {
-        self.class.identity()
-    }
-
     pub(crate) fn definition(&self) -> &Arc<ClassDef> {
         &self.class
     }
 }
 
-impl Transact for Class {
-    async fn commit(&self, txn_id: TxnId) -> TCResult<()> {
-        self.storage.commit(txn_id).await.map_err(TCError::from)
-    }
-
-    async fn rollback(&self, txn_id: &TxnId) -> TCResult<()> {
-        self.storage.rollback(*txn_id).await.map_err(TCError::from)
-    }
-
-    async fn finalize(&self, txn_id: &TxnId) -> TCResult<()> {
-        self.storage.finalize(*txn_id).await.map_err(TCError::from)
-    }
-}
+crate::cluster::transact_storage!(Class);
 
 impl crate::cluster::DirItem for Class {
+    type Definition = ClassDef;
+
+    fn parse_definition(identity: &Link, definition: Scalar) -> TCResult<ClassDef> {
+        ClassDef::from_definition(identity.clone(), definition)
+            .map_err(|error| TCError::bad_request(error.to_string()))
+    }
+
+    fn matches(&self, class: &ClassDef) -> bool {
+        self.class.digest() == class.digest()
+    }
+
+    #[cfg(feature = "http-client")]
+    fn immutable_digest(&self) -> Option<[u8; 32]> {
+        Some(*self.class.digest())
+    }
+
+    async fn validate_install(txn: &crate::TxnHandle, class: &ClassDef) -> TCResult<()> {
+        class.validate_install(txn).await
+    }
+
+    fn replication(identity: &Link, class: &ClassDef) -> (tc_ir::Scalar, crate::State) {
+        (
+            tc_value::Value::from(identity.clone()).into(),
+            class.definition().into(),
+        )
+    }
+
+    async fn create(
+        txn: &crate::TxnHandle,
+        storage: txfs::Dir<TxnId, ApplicationBlock>,
+        identity: Link,
+        class: ClassDef,
+    ) -> TCResult<Self> {
+        let txn_id = txn.id();
+        storage
+            .create_file(
+                txn_id,
+                MANIFEST.parse().expect("manifest file name"),
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
+                    identity,
+                    class.definition(),
+                ))),
+            )
+            .await
+            .map_err(TCError::from)?;
+
+        Ok(Self::new(storage, class))
+    }
+
     async fn validate_delete(
         &self,
         namespace: &crate::cluster::Dir<Self>,
         txn: &crate::TxnHandle,
     ) -> TCResult<()> {
         namespace
-            .visit_items(txn.id(), &mut |class| {
+            .visit_items(txn.id(), &mut |cluster| {
+                let class = cluster.state();
                 if class.class.extends() == self.identity() {
                     return Err(TCError::conflict(format!(
                         "Class is a parent of {}",
@@ -176,16 +141,12 @@ impl crate::cluster::DirItem for Class {
             .await
     }
 
-    fn identity(&self) -> &Link {
-        self.identity()
-    }
-
-    fn bind(&self, txn: &crate::TxnHandle) -> crate::TxnHandle {
-        txn.for_application(self.scope())
+    fn scope(&self) -> &Arc<crate::txn::DependencyScope> {
+        &self.scope
     }
 }
 
-impl crate::cluster::AsyncHash for Class {
+impl crate::cluster::Resource for Class {
     async fn hash(&self, _txn: &crate::TxnHandle) -> TCResult<[u8; 32]> {
         Ok(*self.class.digest())
     }
@@ -196,28 +157,6 @@ impl Route<crate::State> for Class {
         &'a self,
         path: &[PathSegment],
     ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
-        if path.is_empty() {
-            Some(Box::new(self))
-        } else {
-            self.class.route(path)
-        }
-    }
-}
-
-impl<'a> Handler<'a, crate::State> for &'a Class {
-    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let class = *self;
-        Box::new(class.class.as_ref()).get()
-    }
-
-    fn post<'txn>(self: Box<Self>) -> Option<PostHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let class = *self;
-        Box::new(class.class.as_ref()).post()
+        self.class.route(path)
     }
 }

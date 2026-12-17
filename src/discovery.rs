@@ -1,16 +1,14 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-#[cfg(feature = "mdns")]
 use std::time::Duration;
-
 #[cfg(feature = "mdns")]
-use tc_error::{TCError, TCResult};
+use std::{
+    env,
+    net::{IpAddr, SocketAddr},
+};
 
 #[cfg(feature = "mdns")]
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-
-#[cfg(feature = "mdns")]
-use std::env;
+use tc_error::{TCError, TCResult};
+use tinychain::replication::normalize_peer;
 
 #[cfg(feature = "mdns")]
 const SERVICE_TYPE: &str = "_tinychain._tcp.local.";
@@ -112,68 +110,56 @@ fn mdns_error(cause: impl std::fmt::Display) -> TCError {
     TCError::internal(cause.to_string())
 }
 
-pub(crate) fn self_peer(bind: SocketAddr, advertise_ip: Option<IpAddr>) -> Option<String> {
-    let ip = if bind.ip().is_unspecified() {
-        advertise_ip
-    } else {
-        Some(bind.ip())
-    }?;
-
-    Some(format!("http://{}:{}", ip, bind.port()))
-}
-
-pub(crate) fn dedupe_peers(peers: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    peers
-        .into_iter()
-        .filter(|peer| seen.insert(peer.clone()))
-        .collect()
-}
-
-pub(crate) fn is_self(
-    peer: &str,
-    bind_ip: IpAddr,
-    advertise_ip: Option<IpAddr>,
+pub(crate) async fn discover_k8s_peers(
+    dns: &str,
     port: u16,
-) -> bool {
-    let Ok(addr) = peer.parse::<SocketAddr>() else {
-        return false;
-    };
+    timeout: Duration,
+) -> TCResult<Vec<String>> {
+    let dns = dns.trim();
+    if dns.trim_matches('.').is_empty() || port == 0 {
+        return Err(TCError::bad_request("invalid Kubernetes discovery address"));
+    }
 
-    let self_ip = if bind_ip.is_unspecified() {
-        advertise_ip
-    } else {
-        Some(bind_ip)
-    };
+    let addresses = tokio::time::timeout(timeout, tokio::net::lookup_host((dns, port)))
+        .await
+        .map_err(|_| TCError::bad_gateway("Kubernetes discovery timed out"))?
+        .map_err(|cause| TCError::bad_gateway(format!("cannot resolve {dns}: {cause}")))?;
 
-    self_ip.is_some_and(|ip| ip == addr.ip() && port == addr.port())
+    let peers: Vec<_> = addresses.map(|address| address.to_string()).collect();
+    if peers.is_empty() {
+        return Err(TCError::bad_gateway(format!("no addresses for {dns}")));
+    }
+
+    Ok(peers)
 }
 
-pub(crate) async fn discover_k8s_peers(dns: &str, port: u16) -> Vec<String> {
-    let mut out = Vec::new();
-    let dns = dns.trim().trim_matches('.');
-    if dns.is_empty() {
-        return out;
+/// Compare origins after binding, including the actual port and IPv6 brackets.
+pub(crate) fn seed_peers(
+    peers: &mut Vec<String>,
+    local_origins: &[pathlink::Host],
+    scheduled: &mut std::collections::HashSet<String>,
+) -> TCResult<Option<String>> {
+    if peers.is_empty() {
+        return Ok(None);
     }
 
-    if let Ok(addrs) = (dns, port).to_socket_addrs() {
-        for addr in addrs {
-            out.push(addr.to_string());
-        }
+    let mut origins = local_origins
+        .iter()
+        .map(|host| normalize_peer(&host.to_string()));
+
+    let local = origins.next().ok_or_else(|| {
+        TCError::bad_request("peer bootstrap requires a concrete bind or advertised IP")
+    })??;
+
+    scheduled.insert(local.clone());
+    for origin in origins {
+        scheduled.insert(origin?);
     }
 
-    out
-}
-
-#[cfg(feature = "mdns")]
-pub(crate) fn advertise_ip(bind: SocketAddr, override_ip: Option<IpAddr>) -> Option<IpAddr> {
-    if let Some(ip) = override_ip {
-        return Some(ip);
+    for peer in peers.iter_mut() {
+        *peer = normalize_peer(peer)?;
     }
 
-    if bind.ip().is_unspecified() {
-        None
-    } else {
-        Some(bind.ip())
-    }
+    peers.retain(|peer| scheduled.insert(peer.clone()));
+    Ok((!peers.is_empty()).then_some(local))
 }

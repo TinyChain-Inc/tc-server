@@ -1,9 +1,15 @@
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use tc_error::{Pressure, PressureReason, TCError, TCResult};
+use tc_ir::{Id, Map, Scalar};
+use tc_value::Value;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
@@ -100,7 +106,8 @@ impl Default for HostLimits {
 pub struct Deadline(Instant);
 
 impl Deadline {
-    pub(crate) fn at(instant: Instant) -> Self {
+    /// Construct a deadline from an absolute monotonic clock instant.
+    pub fn at(instant: Instant) -> Self {
         Self(instant)
     }
 
@@ -153,57 +160,31 @@ impl Deadline {
     }
 }
 
-/// A point-in-time view produced by the resource which owns the capacity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CapacitySnapshot {
-    resource: String,
-    limit: usize,
-    in_flight: usize,
-    wait_count: u64,
-    wait_time_ms: u64,
-    rejection_count: u64,
-    best_effort_drop_count: u64,
-}
-
 #[derive(Clone)]
 pub struct HostResources {
     inner: Arc<HostResourcesInner>,
-}
-
-#[derive(Clone)]
-pub(crate) struct ApplicationAdmission {
-    resources: HostResources,
-    deadline: Deadline,
-}
-
-impl ApplicationAdmission {
-    pub(crate) async fn acquire(
-        &self,
-        bytes: usize,
-    ) -> TCResult<tokio::sync::OwnedSemaphorePermit> {
-        self.resources
-            .admit_application_bytes(bytes, self.deadline)
-            .await
-    }
 }
 
 struct HostResourcesInner {
     #[cfg(feature = "http-client")]
     http: crate::http_client::HttpClient,
     limits: HostLimits,
-    requests: Arc<Capacity>,
-    connections: Arc<Capacity>,
-    graph: Arc<Capacity>,
-    outbound: Arc<Capacity>,
+    requests: Capacity,
+    decision_ingress: Capacity,
+    connections: Capacity,
+    graph: Capacity,
+    outbound: Capacity,
+    decision_outbound: Capacity,
     application_in_flight: Arc<Semaphore>,
 }
 
 impl HostResources {
-    pub(crate) fn application_admission(&self, deadline: Deadline) -> ApplicationAdmission {
-        ApplicationAdmission {
-            resources: self.clone(),
-            deadline,
-        }
+    pub(crate) fn application_capacity(&self) -> usize {
+        self.inner
+            .limits
+            .ingress
+            .application_in_flight_bytes
+            .min(u32::MAX as usize)
     }
 
     pub fn new(limits: HostLimits) -> TCResult<Self> {
@@ -242,12 +223,14 @@ impl HostResources {
         Ok(Self {
             inner: Arc::new(HostResourcesInner {
                 #[cfg(feature = "http-client")]
-                http: crate::http_client::client(),
+                http: crate::http_client::HttpClient::new()?,
                 limits,
                 requests,
+                decision_ingress: Capacity::new("/host/resource/decision", 1),
                 connections,
                 graph,
                 outbound,
+                decision_outbound: Capacity::new("/host/resource/decision/rpc", 1),
                 application_in_flight,
             }),
         })
@@ -261,21 +244,55 @@ impl HostResources {
         Deadline::after(self.inner.limits.execution.request_deadline)
     }
 
-    pub(crate) async fn admit_request(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
-        self.inner.requests.clone().acquire(deadline).await
+    pub(crate) async fn admit_request(&self, deadline: Deadline) -> TCResult<OwnedSemaphorePermit> {
+        self.inner.requests.acquire(deadline).await
+    }
+
+    pub(crate) fn try_admit_request(
+        &self,
+        deadline: Deadline,
+    ) -> TCResult<Option<OwnedSemaphorePermit>> {
+        self.inner.requests.try_acquire(Some(deadline))
+    }
+
+    pub(crate) async fn admit_decision_request(
+        &self,
+        deadline: Deadline,
+    ) -> TCResult<(OwnedSemaphorePermit, bool)> {
+        self.inner
+            .requests
+            .acquire_with(&self.inner.decision_ingress, deadline)
+            .await
     }
 
     #[cfg(feature = "http-server")]
-    pub(crate) async fn admit_connection(&self) -> TCResult<CapacityPermit> {
-        self.inner.connections.clone().acquire(None).await
+    pub(crate) async fn admit_connection(&self) -> TCResult<OwnedSemaphorePermit> {
+        self.inner.connections.acquire(None).await
     }
 
-    pub(crate) async fn admit_graph_op(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
-        self.inner.graph.clone().acquire(deadline).await
+    pub(crate) async fn admit_graph_op(
+        &self,
+        deadline: Deadline,
+    ) -> TCResult<OwnedSemaphorePermit> {
+        self.inner.graph.acquire(deadline).await
     }
 
-    pub(crate) async fn admit_outbound(&self, deadline: Deadline) -> TCResult<CapacityPermit> {
-        self.inner.outbound.clone().acquire(deadline).await
+    pub(crate) async fn admit_outbound(
+        &self,
+        deadline: Deadline,
+        locked: bool,
+    ) -> TCResult<OwnedSemaphorePermit> {
+        if locked {
+            let (permit, _) = self
+                .inner
+                .outbound
+                .acquire_with(&self.inner.decision_outbound, deadline)
+                .await?;
+
+            return Ok(permit);
+        }
+
+        self.inner.outbound.acquire(deadline).await
     }
 
     #[cfg(feature = "http-client")]
@@ -288,9 +305,11 @@ impl HostResources {
         bytes: usize,
         deadline: Deadline,
     ) -> TCResult<OwnedSemaphorePermit> {
+        deadline.check()?;
         let bytes = u32::try_from(bytes)
             .map_err(|_| TCError::bad_request("application body exceeds admission range"))?;
-        deadline
+
+        let permit = deadline
             .wait(Arc::clone(&self.inner.application_in_flight).acquire_many_owned(bytes))
             .await?
             .map_err(|_| {
@@ -301,19 +320,24 @@ impl HostResources {
                         PressureReason::Saturated,
                     ),
                 )
-            })
+            })?;
+
+        deadline.check()?;
+        Ok(permit)
     }
 
-    pub(crate) fn state(&self) -> crate::State {
-        crate::State::Tuple(
+    pub(crate) fn metrics(&self) -> Scalar {
+        Scalar::Tuple(
             [
                 &self.inner.requests,
                 &self.inner.connections,
                 &self.inner.graph,
                 &self.inner.outbound,
+                &self.inner.decision_ingress,
+                &self.inner.decision_outbound,
             ]
             .into_iter()
-            .map(|capacity| capacity_state(capacity.snapshot()))
+            .map(|capacity| capacity.metrics())
             .collect(),
         )
     }
@@ -334,16 +358,14 @@ fn validate_execution_limits(limits: &ExecutionLimits) -> TCResult<()> {
     }
 
     let capacities = [
-        ("parallel graph operations", limits.parallel_graph_ops),
-        ("outbound requests", limits.outbound_requests),
         ("graph nodes", limits.max_graph_nodes),
         ("graph edges", limits.max_graph_edges),
         ("execution depth", limits.max_execution_depth),
         ("operation invocations", limits.max_op_invocations),
         ("WASM memory bytes", limits.wasm_memory_bytes),
         ("WASM result bytes", limits.wasm_result_bytes),
-        ("WASM compilations", limits.wasm_compilations),
     ];
+
     if let Some((name, _)) = capacities.into_iter().find(|(_, value)| *value == 0) {
         return Err(TCError::bad_request(format!("{name} must be nonzero")));
     }
@@ -358,127 +380,115 @@ fn validate_execution_limits(limits: &ExecutionLimits) -> TCResult<()> {
     Ok(())
 }
 
-fn capacity_state(snapshot: CapacitySnapshot) -> crate::State {
-    use tc_ir::{Id, Map};
-    use tc_value::Value;
-
-    let entry = |name: &str, value| -> (Id, crate::State) {
-        (name.parse().expect("capacity field"), value)
-    };
-
-    crate::State::from(Map::from_iter([
-        entry(
-            "resource",
-            crate::State::from(Value::from(snapshot.resource)),
-        ),
-        entry("limit", crate::State::from(snapshot.limit as u64)),
-        entry("in_flight", crate::State::from(snapshot.in_flight as u64)),
-        entry("wait_count", crate::State::from(snapshot.wait_count)),
-        entry("wait_time_ms", crate::State::from(snapshot.wait_time_ms)),
-        entry(
-            "rejection_count",
-            crate::State::from(snapshot.rejection_count),
-        ),
-        entry(
-            "best_effort_drop_count",
-            crate::State::from(snapshot.best_effort_drop_count),
-        ),
-    ]))
-}
-
-impl Default for HostResources {
-    fn default() -> Self {
-        Self::new(HostLimits::default()).expect("default host limits are valid")
-    }
-}
-
 struct Capacity {
-    resource: String,
+    resource: &'static str,
     limit: usize,
     semaphore: Arc<Semaphore>,
-    in_flight: AtomicUsize,
     wait_count: AtomicU64,
     wait_nanos: AtomicU64,
     rejection_count: AtomicU64,
-    best_effort_drop_count: AtomicU64,
 }
 
 impl Capacity {
-    fn new(resource: impl Into<String>, limit: usize) -> Arc<Self> {
-        assert!(limit > 0, "resource capacity must be nonzero");
-        Arc::new(Self {
-            resource: resource.into(),
+    fn new(resource: &'static str, limit: usize) -> Self {
+        Self {
+            resource,
             limit,
             semaphore: Arc::new(Semaphore::new(limit)),
-            in_flight: AtomicUsize::new(0),
             wait_count: AtomicU64::new(0),
             wait_nanos: AtomicU64::new(0),
             rejection_count: AtomicU64::new(0),
-            best_effort_drop_count: AtomicU64::new(0),
-        })
+        }
+    }
+
+    async fn acquire_with(
+        &self,
+        reserve: &Self,
+        deadline: Deadline,
+    ) -> TCResult<(OwnedSemaphorePermit, bool)> {
+        tokio::select! {
+            biased;
+            permit = self.acquire(deadline) => permit.map(|permit| (permit, false)),
+            permit = reserve.acquire(deadline) => permit.map(|permit| (permit, true)),
+        }
     }
 
     async fn acquire(
-        self: Arc<Self>,
+        &self,
         deadline: impl Into<Option<Deadline>>,
-    ) -> TCResult<CapacityPermit> {
-        let permit = match Arc::clone(&self.semaphore).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                self.wait_count.fetch_add(1, Ordering::Relaxed);
-                let started = Instant::now();
-                let acquire = Arc::clone(&self.semaphore).acquire_owned();
-                let result = match deadline.into() {
-                    Some(deadline) => deadline.wait(acquire).await.ok(),
-                    None => Some(acquire.await),
-                };
+    ) -> TCResult<OwnedSemaphorePermit> {
+        let deadline = deadline.into();
+        if let Some(permit) = self.try_acquire(deadline)? {
+            return Ok(permit);
+        }
 
-                let nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                self.wait_nanos.fetch_add(nanos, Ordering::Relaxed);
-                match result {
-                    Some(Ok(permit)) => permit,
-                    _ => return Err(self.rejected()),
-                }
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => return Err(self.rejected()),
+        self.wait_count.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let acquire = Arc::clone(&self.semaphore).acquire_owned();
+        let result = match deadline {
+            Some(deadline) => deadline.wait(acquire).await.ok(),
+            None => Some(acquire.await),
         };
 
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        Ok(CapacityPermit {
-            owner: self,
-            _permit: permit,
-        })
+        let nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.wait_nanos.fetch_add(nanos, Ordering::Relaxed);
+        match result {
+            Some(Ok(permit)) => self.check_admission(deadline).map(|()| permit),
+            _ => Err(self.rejected()),
+        }
+    }
+
+    fn try_acquire(&self, deadline: Option<Deadline>) -> TCResult<Option<OwnedSemaphorePermit>> {
+        if let Some(deadline) = deadline {
+            deadline.check()?;
+        }
+
+        match Arc::clone(&self.semaphore).try_acquire_owned() {
+            Ok(permit) => self.check_admission(deadline).map(|()| Some(permit)),
+            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed) => Err(self.rejected()),
+        }
+    }
+
+    fn check_admission(&self, deadline: Option<Deadline>) -> TCResult<()> {
+        // A ready permit can win the same poll as its timeout.
+        if deadline.is_some_and(Deadline::is_expired) {
+            return Err(self.rejected());
+        }
+
+        Ok(())
     }
 
     fn rejected(&self) -> TCError {
         self.rejection_count.fetch_add(1, Ordering::Relaxed);
         TCError::resource_unavailable(
             format!("{} is at capacity", self.resource),
-            Pressure::new(&self.resource, PressureReason::Saturated).with_retry_after_ms(1000),
+            Pressure::new(self.resource, PressureReason::Saturated).with_retry_after_ms(1000),
         )
     }
 
-    fn snapshot(&self) -> CapacitySnapshot {
-        CapacitySnapshot {
-            resource: self.resource.clone(),
-            limit: self.limit,
-            in_flight: self.in_flight.load(Ordering::Relaxed),
-            wait_count: self.wait_count.load(Ordering::Relaxed),
-            wait_time_ms: self.wait_nanos.load(Ordering::Relaxed) / 1_000_000,
-            rejection_count: self.rejection_count.load(Ordering::Relaxed),
-            best_effort_drop_count: self.best_effort_drop_count.load(Ordering::Relaxed),
-        }
-    }
-}
+    fn metrics(&self) -> Scalar {
+        let entry = |name: &str, value: Scalar| -> (Id, Scalar) {
+            (name.parse().expect("capacity field"), value)
+        };
 
-pub(crate) struct CapacityPermit {
-    owner: Arc<Capacity>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl Drop for CapacityPermit {
-    fn drop(&mut self) {
-        self.owner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        Scalar::Map(Map::from_iter([
+            entry("resource", Value::from(self.resource).into()),
+            entry("limit", (self.limit as u64).into()),
+            entry(
+                "in_flight",
+                ((self.limit - self.semaphore.available_permits()) as u64).into(),
+            ),
+            entry("wait_count", self.wait_count.load(Ordering::Relaxed).into()),
+            entry(
+                "wait_time_ms",
+                (self.wait_nanos.load(Ordering::Relaxed) / 1_000_000).into(),
+            ),
+            entry(
+                "rejection_count",
+                self.rejection_count.load(Ordering::Relaxed).into(),
+            ),
+        ]))
     }
 }
 

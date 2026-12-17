@@ -1,10 +1,6 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use tc_ir::{Scalar, Transact, TxnId, Typed};
 
-use base64::Engine as _;
-use tc_ir::{Scalar, Transact, TxnId};
-use txn_lock::map::Entry;
-
-use super::{Cluster, Resolved};
+use super::{Cluster, DirEntry, Resource};
 use crate::replication::Replica;
 
 #[tokio::test]
@@ -14,22 +10,22 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         .parse()
         .expect("Service identity");
 
-    let segments = crate::uri::validate_identity(&identity, "service").expect("identity");
-    let path = identity.path()[1..].to_vec();
+    let path = crate::uri::validate_identity(&identity, "service")
+        .unwrap()
+        .to_vec();
+
     let attrs: tc_ir::Map<Scalar> = [("label", "test"), ("version", "one")]
         .into_iter()
         .map(|(name, value)| (name.parse().unwrap(), tc_value::Value::from(value).into()))
         .collect();
 
-    let expected_hash = async_hash::Hash::<async_hash::Sha256>::hash(&attrs);
+    let expected_hash = async_hash::Hash::<async_hash::Sha256>::hash(Typed(&attrs));
     let definition = Scalar::Map(attrs);
     let create_txn = kernel.test_txn().await;
     let create_txn_id = create_txn.id();
     kernel
         .test_services()
-        .create_item(&create_txn, &segments, move |storage| {
-            crate::service::Service::create(create_txn_id, storage, identity, definition, 8)
-        })
+        .create_item(&create_txn, &path, &identity, definition)
         .await
         .expect("create nested Service");
 
@@ -40,9 +36,7 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         .expect("commit nested tree");
 
     let txn = kernel.test_txn().await;
-    let Resolved::Item {
-        cluster, ancestors, ..
-    } = kernel
+    let (_, DirEntry::Item(cluster)) = kernel
         .test_services()
         .lookup(&txn, &path)
         .await
@@ -51,34 +45,46 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         panic!("expected nested Service item");
     };
 
-    let hash = crate::cluster::AsyncHash::hash(cluster.state(), &txn)
+    let hash = crate::cluster::Resource::hash(cluster.state(), &txn)
         .await
         .unwrap();
 
     assert_eq!(hash, <[u8; 32]>::from(expected_hash));
 
-    let parent = &ancestors.last().expect("parent directory").0;
-    let replica = Replica {
-        endpoint: "http://replica.example".into(),
-        host: "/host".into(),
-        actor_id: "replica".into(),
-        algorithm: rjwt::AlgKind::Falcon512,
-        public_key_b64: "key".into(),
+    let ([], DirEntry::Dir(parent)) = kernel
+        .test_services()
+        .lookup(&txn, &path[..path.len() - 1])
+        .await
+        .unwrap()
+    else {
+        panic!("expected parent directory")
     };
 
+    let parent = &parent;
+    let replica = crate::replication::test_replica("replica");
+
+    let root = kernel.test_services();
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    root.reserve_descendants(&txn).await.unwrap();
     insert_replica(parent, txn.id(), replica.clone()).await;
+    drop(call);
     kernel
         .test_services()
         .commit(txn.id())
         .await
         .expect("recursive commit");
 
-    assert!(has_replica(parent, txn.id(), &replica.endpoint).await);
+    assert!(has_replica(parent, txn.id(), replica.endpoint()).await);
     let rollback_txn = kernel.test_txn().await;
+    let (rollback_txn, call) = root.enter(&rollback_txn).await.unwrap();
+    root.reserve_descendants(&rollback_txn).await.unwrap();
+    drop(call);
     parent
         .replicas
-        .remove(rollback_txn.id(), &replica.endpoint)
+        .write(rollback_txn.id())
         .await
+        .unwrap()
+        .remove(replica.endpoint())
         .expect("stage replica removal");
 
     kernel
@@ -87,12 +93,15 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         .await
         .expect("recursive rollback");
 
-    assert!(has_replica(parent, rollback_txn.id(), &replica.endpoint).await);
+    assert!(has_replica(parent, rollback_txn.id(), replica.endpoint()).await);
     let pending_txn = kernel.test_txn().await;
-    let pending = Replica {
-        endpoint: "http://pending.example".into(),
-        ..replica
-    };
+    let pending = Replica::new(
+        "http://pending.example".into(),
+        replica.host().clone(),
+        replica.actor_id().to_owned(),
+        replica.verifying_key().clone(),
+    )
+    .unwrap();
 
     insert_replica(parent, pending_txn.id(), pending.clone()).await;
     kernel
@@ -101,30 +110,28 @@ async fn root_lifecycle_delegates_to_nested_cluster_replica_state() {
         .await
         .expect("recursive finalization");
 
-    assert!(!has_replica(parent, pending_txn.id(), &pending.endpoint).await);
+    assert!(!has_replica(parent, pending_txn.id(), pending.endpoint()).await);
 }
 
 async fn has_replica<T>(cluster: &Cluster<T>, txn_id: TxnId, endpoint: &str) -> bool {
     cluster
-        .replica_snapshot(txn_id)
+        .replicas(txn_id)
         .await
         .unwrap()
         .iter()
-        .any(|known| known.endpoint == endpoint)
+        .any(|known| known.endpoint() == endpoint)
 }
 
 async fn insert_replica<T>(cluster: &Cluster<T>, txn_id: TxnId, replica: Replica) {
-    let entry = cluster
-        .replicas
-        .entry(txn_id, replica.endpoint.clone())
-        .await
-        .unwrap();
-
-    let Entry::Vacant(entry) = entry else {
-        panic!("new replica already exists")
-    };
-
-    entry.insert(replica).unwrap();
+    assert!(
+        cluster
+            .replicas
+            .write(txn_id)
+            .await
+            .unwrap()
+            .insert(replica.endpoint().to_owned(), replica)
+            .is_none()
+    );
 }
 
 async fn service_fixture(label: &str) -> (crate::Kernel, pathlink::Link) {
@@ -143,17 +150,8 @@ async fn service_fixture(label: &str) -> (crate::Kernel, pathlink::Link) {
     let segments = crate::uri::validate_identity(&identity, "service").expect("identity");
     let txn = kernel.test_txn().await;
     let txn_id = txn.id();
-    let created_identity = identity.clone();
     root.clone()
-        .create_item(&txn, &segments, move |storage| {
-            crate::service::Service::create(
-                txn_id,
-                storage,
-                created_identity,
-                Scalar::Map(tc_ir::Map::new()),
-                8,
-            )
-        })
+        .create_item(&txn, segments, &identity, Scalar::Map(tc_ir::Map::new()))
         .await
         .expect("create Service");
 
@@ -162,21 +160,109 @@ async fn service_fixture(label: &str) -> (crate::Kernel, pathlink::Link) {
 }
 
 #[tokio::test]
-async fn immutable_install_skips_preparation_and_failed_creation_is_not_published() {
-    let (kernel, identity) = service_fixture("immutable-install-preparation").await;
-    let root = kernel.test_services();
-    let preparations = AtomicUsize::new(0);
+async fn failed_dependency_preparation_never_enlists_a_rollback_target() {
+    use std::{sync::Arc, time::Duration};
+
+    use tc_error::ErrorKind;
+    use tc_ir::{Map, Method};
+    use tc_state::Gateway;
+
+    let (kernel, identity) = service_fixture("dependency-preflight").await;
     let txn = kernel.test_txn().await;
-    let service = root
-        .clone()
-        .lookup(&txn, &identity.path()[1..])
+    let cluster = kernel
+        .test_services()
+        .lookup_item(&txn, &identity.path()[1..])
         .await
-        .unwrap()
-        .exact_item()
         .unwrap()
         .unwrap();
 
-    let hash = crate::cluster::AsyncHash::hash(service.state(), &txn)
+    let missing: pathlink::Link = "/service/example/missing/1.0.0".parse().unwrap();
+    let remote: pathlink::Link = "https://example.com/service/test/other/1.0.0"
+        .parse()
+        .unwrap();
+
+    let members = [missing.clone(), remote.clone()].map(|target| {
+        Scalar::from(tc_ir::TCRef::Op(tc_ir::OpRef::Post((
+            tc_ir::Subject::Link(target),
+            Map::new(),
+        ))))
+    });
+
+    let scope = Arc::new(crate::txn::DependencyScope::new(identity.clone(), &members));
+
+    let (caller, call) = cluster.enter(&txn).await.unwrap();
+    let restricted = caller
+        .clone()
+        .for_application(Arc::clone(&scope), Method::Put);
+
+    assert_eq!(
+        restricted
+            .post(missing.clone(), Map::new())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorKind::BadRequest
+    );
+
+    let caller = caller.for_application(scope, Method::Post);
+    assert_eq!(
+        caller.post(missing, Map::new()).await.unwrap_err().code(),
+        ErrorKind::NotFound
+    );
+
+    assert_eq!(
+        caller
+            .delete(identity, Scalar::default())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorKind::BadRequest
+    );
+
+    let expired = caller
+        .clone()
+        .restrict_deadline(crate::Deadline::after(Duration::ZERO));
+
+    assert_eq!(
+        expired
+            .post(remote.clone(), Map::new())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorKind::Unavailable
+    );
+
+    assert_eq!(
+        caller.post(remote, Map::new()).await.unwrap_err().code(),
+        ErrorKind::BadGateway
+    );
+
+    drop(call);
+
+    txn.lock_coordinator(crate::TransactionOutcome::Rollback)
+        .unwrap();
+
+    cluster
+        .decide(&txn, crate::TransactionOutcome::Rollback)
+        .await
+        .unwrap();
+
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn immutable_install_skips_preparation_and_failed_creation_is_not_published() {
+    let (kernel, identity) = service_fixture("immutable-install-preparation").await;
+    let root = kernel.test_services();
+    let txn = kernel.test_txn().await;
+    let service = root
+        .clone()
+        .lookup_item(&txn, &identity.path()[1..])
+        .await
+        .unwrap()
+        .unwrap();
+
+    let hash = crate::cluster::Resource::hash(service.state(), &txn)
         .await
         .unwrap();
 
@@ -188,34 +274,35 @@ async fn immutable_install_skips_preparation_and_failed_creation_is_not_publishe
             .await
             .with_claims(vec![crate::Claim::new(identity.clone(), umask::USER_WRITE)]);
 
+        let (txn, call) = root.enter(&txn).await.unwrap();
         let result = root
             .clone()
-            .create_item_if_absent(
-                &txn,
-                &identity,
-                || Ok(conflict),
-                |_, conflict| !conflict,
-                |_| async {
-                    preparations.fetch_add(1, Ordering::Relaxed);
-                    Ok(((Scalar::default(), crate::State::default()), |_| {
-                        std::future::ready(Err::<crate::service::Service, _>(
-                            tc_error::TCError::internal("unexpected creation"),
-                        ))
-                    }))
-                },
-            )
+            .install(&txn, &identity, || {
+                Ok(if conflict {
+                    Scalar::default()
+                } else {
+                    Scalar::Map(tc_ir::Map::new())
+                })
+            })
             .await;
 
+        drop(call);
+
+        let (_, child_call) = service.enter(&txn).await.expect("no structural edit");
+        let peer = crate::replication::test_replica("independent");
+        insert_replica(&service, txn.id(), peer.clone()).await;
         if conflict {
             assert_eq!(result.unwrap_err().code(), tc_error::ErrorKind::Conflict);
+            root.rollback(&txn.id()).await.unwrap();
         } else {
             result.unwrap();
+            root.commit(txn.id()).await.unwrap();
         }
 
-        let (_, call) = service.enter(&txn).await.expect("no structural edit");
-        drop(call);
-        assert_eq!(preparations.load(Ordering::Relaxed), 0);
-        root.rollback(&txn.id()).await.unwrap();
+        assert!(has_replica(&service, txn.id(), peer.endpoint()).await);
+        drop(child_call);
+        service.rollback(&txn.id()).await.unwrap();
+        assert!(!has_replica(&service, txn.id(), peer.endpoint()).await);
     }
 
     let failed = pathlink::Link::from(pathlink::path_label(&[
@@ -227,44 +314,26 @@ async fn immutable_install_skips_preparation_and_failed_creation_is_not_publishe
         .await
         .with_claims(vec![crate::Claim::new(failed.clone(), umask::USER_WRITE)]);
 
-    let key = root.protocol.verifying_key();
-    let replica = Replica {
-        endpoint: "http://replica.invalid".into(),
-        host: root.protocol.host().to_string(),
-        actor_id: root.protocol.actor_id().to_string(),
-        algorithm: key.alg(),
-        public_key_b64: base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-    };
-
-    insert_replica(&root, txn.id(), replica).await;
-    root.claim(&txn).await.unwrap();
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    insert_replica(&root, txn.id(), crate::replication::test_replica("replica")).await;
     assert_eq!(root.replication_peers(&txn).await.unwrap().len(), 1);
     let error = root
         .clone()
-        .create_item_if_absent(
-            &txn,
-            &failed,
-            || Ok(()),
-            |_, _| true,
-            |_| async {
-                Ok(((Scalar::default(), crate::State::default()), |_| {
-                    std::future::ready(Err::<crate::service::Service, _>(
-                        tc_error::TCError::bad_request("fixture creation failure"),
-                    ))
-                }))
-            },
-        )
+        .install(&txn, &failed, || Ok(Scalar::default()))
         .await
         .unwrap_err();
 
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
     assert!(
-        matches!(root.lookup(&txn, &failed.path()[1..]).await.unwrap(),
-        Resolved::Dir { unmatched, .. } if !unmatched.is_empty())
+        matches!(root.clone().lookup(&txn, &failed.path()[1..]).await.unwrap(),
+        (unmatched, DirEntry::Dir(_)) if !unmatched.is_empty())
     );
 
-    // No child owner was constructed to delegate rollback to. Discard this
-    // unpublished owner after inspecting the failed construction.
+    drop(call);
+    root.rollback(&txn.id())
+        .await
+        .expect("the namespace can discard an unfinished child");
+
     drop(txn);
     kernel.shutdown().await;
 }
@@ -297,7 +366,7 @@ async fn ordinary_lookup_claims_only_the_selected_cluster() {
         ),
     ] {
         let path = PathBuf::from(path);
-        let Resolved::Dir { cluster, unmatched } = root
+        let (unmatched, DirEntry::Dir(cluster)) = root
             .clone()
             .lookup(&txn, &path)
             .await
@@ -312,14 +381,10 @@ async fn ordinary_lookup_claims_only_the_selected_cluster() {
             "{case}: wrong directory",
         );
 
-        assert_eq!(&*unmatched, &path[consumed..], "{case}: wrong suffix");
+        assert_eq!(unmatched, &path[consumed..], "{case}: wrong suffix");
     }
 
-    let Resolved::Item {
-        cluster,
-        suffix,
-        ancestors,
-    } = root
+    let (suffix, DirEntry::Item(cluster)) = root
         .clone()
         .lookup(&txn, &identity.path()[1..])
         .await
@@ -330,22 +395,12 @@ async fn ordinary_lookup_claims_only_the_selected_cluster() {
 
     assert_eq!(cluster.path(), identity.path());
     assert!(suffix.is_empty());
-    assert_eq!(ancestors.len(), identity.path().len() - 1);
-    for (index, (parent, name)) in ancestors.iter().enumerate() {
-        assert_eq!(&parent.path()[..], &identity.path()[..index + 1]);
-        assert_eq!(name, &identity.path()[index + 1]);
-    }
-
     let target = identity
         .clone()
         .append(pathlink::label(crate::cluster::REPLICAS))
         .append(pathlink::label("peer"));
 
-    let Resolved::Item {
-        cluster: selected,
-        suffix,
-        ancestors: selected_ancestors,
-    } = root
+    let (suffix, DirEntry::Item(selected)) = root
         .lookup(&txn, &target.path()[1..])
         .await
         .expect("resolve Service suffix")
@@ -354,19 +409,28 @@ async fn ordinary_lookup_claims_only_the_selected_cluster() {
     };
 
     assert_eq!(selected.path(), identity.path());
-    assert_eq!(&*suffix, &target.path()[identity.path().len()..]);
-    assert_eq!(selected_ancestors.len(), ancestors.len());
-    for ((parent, name), (expected_parent, expected_name)) in
-        selected_ancestors.iter().zip(&ancestors)
-    {
-        assert_eq!(parent.path(), expected_parent.path());
-        assert_eq!(name, expected_name);
-    }
+    assert_eq!(suffix, &target.path()[identity.path().len()..]);
 
     assert!(
         txn.claimed_paths().is_empty(),
         "lookup must not claim directories"
     );
+
+    let replicas = super::super::replicas::replicas_link(identity.path());
+    for target in [
+        "/service".to_owned(),
+        identity.to_string(),
+        replicas.to_string(),
+    ] {
+        let request = kernel
+            .begin_request(tc_ir::Method::Get, &target, None)
+            .await
+            .unwrap();
+
+        let read = request.txn().clone();
+        assert!(request.execute_state(None).await.unwrap().is_some());
+        assert!(!read.has_claims(), "{target} must stay ownerless");
+    }
 
     let (first, second) = tokio::join!(cluster.claim(&txn), cluster.claim(&txn));
     let first = first.unwrap();
@@ -383,12 +447,6 @@ async fn ordinary_lookup_claims_only_the_selected_cluster() {
         std::collections::BTreeSet::from([identity.path().clone()])
     );
 
-    assert!(
-        ancestors
-            .iter()
-            .all(|(directory, _)| { selected.leader(directory.path()).is_none() })
-    );
-
     drop(call);
     kernel.shutdown().await;
 }
@@ -400,10 +458,8 @@ async fn namespace_structure_rejects_enlisted_descendants() {
     let txn = kernel.test_txn().await;
     let cluster = root
         .clone()
-        .lookup(&txn, &identity.path()[1..])
+        .lookup_item(&txn, &identity.path()[1..])
         .await
-        .expect("resolve Service")
-        .exact_item()
         .expect("item")
         .expect("Service exists");
 
@@ -414,7 +470,7 @@ async fn namespace_structure_rejects_enlisted_descendants() {
             &identity,
             tc_ir::Method::Delete,
             Some(crate::State::default()),
-            crate::service::Root(&root),
+            &crate::cluster::Install::new(&root),
         )
         .await
         .unwrap_err();
@@ -430,7 +486,7 @@ async fn namespace_structure_rejects_enlisted_descendants() {
             Some(crate::State::from(tc_value::Value::from(
                 "http://absent.invalid".to_owned(),
             ))),
-            crate::service::Root(&root),
+            &crate::cluster::Install::new(&root),
         )
         .await
         .expect("deleting an absent replica is a no-op");
@@ -440,16 +496,19 @@ async fn namespace_structure_rejects_enlisted_descendants() {
         .await
         .expect("rejected and absent deletions leave admission open");
 
+    let (txn, parent_call) = root.enter(&txn).await.unwrap();
     let error = root
-        .check_structure(txn.id(), &identity.path()[1..])
+        .reserve_descendants(&txn)
         .await
         .expect_err("a structural decision cannot cover a separately enlisted owner");
 
-    assert!(error.to_string().contains("enlisted"));
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    drop(parent_call);
     drop(call);
 
     let txn = kernel.test_txn().await;
-    root.check_structure(txn.id(), &identity.path()[1..])
+    let (txn, _call) = root.enter(&txn).await.unwrap();
+    root.reserve_descendants(&txn)
         .await
         .expect("reserve structural ownership");
 
@@ -460,11 +519,9 @@ async fn namespace_structure_rejects_enlisted_descendants() {
 
     assert!(
         root.clone()
-            .lookup(&txn, &identity.path()[1..])
+            .lookup_item(&txn, &identity.path()[1..])
             .await
-            .expect("lookup after preflight")
-            .exact_item()
-            .expect("item")
+            .expect("item lookup")
             .is_some()
     );
 
@@ -478,21 +535,27 @@ async fn namespace_structure_compares_complete_replica_identities() {
     let txn = kernel.test_txn().await;
     let cluster = root
         .clone()
-        .lookup(&txn, &identity.path()[1..])
+        .lookup_item(&txn, &identity.path()[1..])
         .await
-        .expect("resolve Service")
-        .exact_item()
         .expect("item")
         .expect("Service exists");
 
-    let key = root.protocol.verifying_key();
-    let duplicate_self = Replica {
-        endpoint: "http://alias.example".into(),
-        host: root.protocol.host().to_string(),
-        actor_id: root.protocol.actor_id().to_string(),
-        algorithm: key.alg(),
-        public_key_b64: base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-    };
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    let mut ancestors = Vec::new();
+    root.clone()
+        .walk(&txn, &identity.path()[1..], |dir, name| {
+            ancestors.push((dir, name))
+        })
+        .await
+        .unwrap();
+
+    let duplicate_self = Replica::new(
+        "http://alias.example".into(),
+        root.protocol.host().clone(),
+        root.protocol.actor_id().to_string(),
+        root.protocol.verifying_key(),
+    )
+    .unwrap();
 
     insert_replica(&cluster, txn.id(), duplicate_self).await;
     assert_eq!(
@@ -500,44 +563,41 @@ async fn namespace_structure_compares_complete_replica_identities() {
         cluster.replica_identities(txn.id()).await.unwrap()
     );
 
-    root.check_structure(txn.id(), &identity.path()[1..])
+    root.check_structure(&txn, &ancestors, &cluster)
         .await
         .expect("endpoint aliases do not change replica identity");
 
+    drop(call);
     root.rollback(&txn.id()).await.expect("discard alias");
 
     let txn = kernel.test_txn().await;
+    let (txn, call) = root.enter(&txn).await.unwrap();
     insert_replica(
         &cluster,
         txn.id(),
-        Replica {
-            endpoint: "http://other.example".into(),
-            host: root.protocol.host().to_string(),
-            actor_id: "another-replica".into(),
-            algorithm: key.alg(),
-            public_key_b64: base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-        },
+        Replica::new(
+            "http://other.example".into(),
+            root.protocol.host().clone(),
+            "another-replica".into(),
+            root.protocol.verifying_key(),
+        )
+        .unwrap(),
     )
     .await;
 
     let error = root
-        .check_structure(txn.id(), &identity.path()[1..])
+        .check_structure(&txn, &ancestors, &cluster)
         .await
         .expect_err("different replica membership must reject before deletion");
 
-    assert!(
-        error
-            .to_string()
-            .contains("matching namespace replica sets")
-    );
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    drop(call);
 
     assert!(
         root.clone()
-            .lookup(&txn, &identity.path()[1..])
+            .lookup_item(&txn, &identity.path()[1..])
             .await
-            .expect("lookup after rejection")
-            .exact_item()
-            .expect("item")
+            .expect("item lookup")
             .is_some()
     );
 
@@ -552,10 +612,37 @@ async fn namespace_structure_compares_complete_replica_identities() {
 async fn whole_deletion_retains_the_namespace_decision_owner() {
     let (kernel, identity) = service_fixture("namespace-deletion-owner").await;
     let root = kernel.test_services();
-    let txn = kernel
-        .test_txn()
+    let sibling: pathlink::Link = "/service/example/nested/resource/2.0.0".parse().unwrap();
+    let txn = kernel.test_txn().await.with_claims(vec![
+        crate::Claim::new(identity.clone(), umask::USER_WRITE),
+        crate::Claim::new(sibling.clone(), umask::USER_WRITE),
+    ]);
+
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    root.clone()
+        .install(&txn, &sibling, || Ok(Scalar::Map(tc_ir::Map::new())))
         .await
-        .with_claims(vec![crate::Claim::new(identity.clone(), umask::USER_WRITE)]);
+        .unwrap();
+
+    drop(call);
+    root.clone()
+        .dispatch(
+            &txn,
+            &sibling,
+            tc_ir::Method::Delete,
+            Some(crate::State::default()),
+            &crate::cluster::Install::new(&root),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        root.clone()
+            .lookup_item(&txn, &identity.path()[1..])
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     root.clone()
         .dispatch(
@@ -563,7 +650,7 @@ async fn whole_deletion_retains_the_namespace_decision_owner() {
             &identity,
             tc_ir::Method::Delete,
             Some(crate::State::default()),
-            crate::service::Root(&root),
+            &crate::cluster::Install::new(&root),
         )
         .await
         .expect("delete Service through namespace owner");
@@ -575,15 +662,13 @@ async fn whole_deletion_retains_the_namespace_decision_owner() {
 
     assert!(
         root.clone()
-            .lookup(&txn, &identity.path()[1..])
+            .lookup_item(&txn, &identity.path()[1..])
             .await
-            .expect("resolve deleted path")
-            .exact_item()
             .expect("item lookup")
             .is_none()
     );
 
-    let Resolved::Dir { unmatched, .. } = root
+    let (unmatched, DirEntry::Dir(_)) = root
         .clone()
         .lookup(&txn, &[])
         .await
@@ -608,16 +693,70 @@ async fn whole_deletion_retains_the_namespace_decision_owner() {
 
     drop(txn);
     let read = kernel.test_txn().await;
+    let restored = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        root.clone().lookup_item(&read, &identity.path()[1..]),
+    )
+    .await
+    .expect("rollback must release every descendant before cutoff")
+    .unwrap();
+
+    assert!(restored.is_some());
     assert!(
-        root.clone()
-            .lookup(&read, &identity.path()[1..])
+        root.lookup_item(&read, &sibling.path()[1..])
             .await
-            .expect("resolve restored Service")
-            .exact_item()
-            .expect("item lookup")
-            .is_some()
+            .unwrap()
+            .is_none()
     );
 
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_endpoint_aliases_cannot_create_a_second_vote() {
+    let kernel = crate::txn::test_kernel("replica-alias").await;
+    let root = kernel.test_services();
+    let txn = kernel.test_txn().await.with_claims(vec![crate::Claim::new(
+        "/service/replicas".parse().unwrap(),
+        umask::USER_WRITE,
+    )]);
+
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    let remote = crate::replication::test_replica("remote");
+    let hash = root.state().hash(&txn).await.unwrap();
+
+    {
+        let _write = txn.hold_membership().unwrap();
+        assert!(root.replication_peers(&txn).await.unwrap().is_empty());
+        let error = root
+            .put_replicas(&txn, || Ok(([remote.clone()], hash)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    }
+
+    let alias = Replica::new(
+        "https://alias.example".into(),
+        remote.host().clone(),
+        remote.actor_id().to_string(),
+        remote.verifying_key().clone(),
+    )
+    .unwrap();
+
+    let (first, second) = tokio::join!(
+        root.add_replica(&txn, remote),
+        root.add_replica(&txn, alias)
+    );
+
+    let error = match (first, second) {
+        (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+        result => panic!("expected one admitted endpoint, got {result:?}"),
+    };
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    assert_eq!(root.replicas(txn.id()).await.unwrap().len(), 1);
+    drop(call);
     kernel.shutdown().await;
 }
 
@@ -632,7 +771,7 @@ async fn claiming_a_cluster_does_not_authorize_membership_mutation() {
         .expect("replicas segment")];
 
     let put = root
-        .replica_handler(&path, None)
+        .replica_handler(&path)
         .expect("replica route")
         .put()
         .expect("replica PUT");
@@ -644,7 +783,7 @@ async fn claiming_a_cluster_does_not_authorize_membership_mutation() {
     assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
 
     let delete = root
-        .replica_handler(&path, None)
+        .replica_handler(&path)
         .expect("replica route")
         .delete()
         .expect("replica DELETE");
@@ -654,7 +793,8 @@ async fn claiming_a_cluster_does_not_authorize_membership_mutation() {
         .expect_err("membership deletion also requires authorization");
 
     assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
-    assert!(root.replica_snapshot(txn.id()).await.unwrap().is_empty());
+
+    assert!(root.replicas(txn.id()).await.unwrap().is_empty());
     drop(call);
     kernel.shutdown().await;
 }
@@ -671,10 +811,8 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
     let setup = kernel.test_txn().await;
     let cluster = kernel
         .test_services()
-        .lookup(&setup, &identity.path()[1..])
+        .lookup_item(&setup, &identity.path()[1..])
         .await
-        .unwrap()
-        .exact_item()
         .unwrap()
         .unwrap();
 
@@ -684,22 +822,20 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
     insert_replica(
         &cluster,
         setup.id(),
-        Replica {
-            endpoint: "http://peer.example".into(),
-            host: host.to_string(),
-            actor_id: leader.id().clone(),
-            algorithm: key.alg(),
-            public_key_b64: base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-        },
+        Replica::new(
+            "http://peer.example".into(),
+            host.clone(),
+            leader.id().clone(),
+            key,
+        )
+        .unwrap(),
     )
     .await;
 
     cluster.commit(setup.id()).await.unwrap();
 
     let sign = |actor: &Actor, id: TxnId, resource: pathlink::PathBuf| {
-        let txn = crate::uri::transaction_path(id)
-            .parse::<pathlink::PathBuf>()
-            .unwrap();
+        let txn = crate::uri::transaction_path(id);
 
         let now = SystemTime::now();
         let unlocked = actor
@@ -743,7 +879,7 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
 
     assert_eq!(
         cluster
-            .decide_request(&rejected, &[], tc_ir::Method::Delete, false)
+            .decide(&rejected, TransactionOutcome::Rollback)
             .await
             .unwrap_err()
             .code(),
@@ -789,8 +925,7 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
         .unwrap()
         .clone();
 
-    assert_eq!(participant.owner, (host.to_string(), leader.id().clone()));
-    assert_eq!(participant.leader, (host.to_string(), leader.id().clone()));
+    assert!(participant.led_by(&host, leader.id()));
 
     let late = kernel
         .test_bind(
@@ -806,7 +941,7 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
     );
 
     assert_eq!(
-        participant.enlist(identity.clone(), 1).unwrap_err().code(),
+        participant.enlist(&identity, 1).unwrap_err().code(),
         tc_error::ErrorKind::Conflict
     );
 
@@ -848,20 +983,6 @@ async fn untouched_replica_decisions_require_exact_leadership_and_seal_admission
             )
             .await
             .unwrap();
-
-        // Envelope errors precede authority checks and never enroll a replica.
-        for (method, has_body) in [(tc_ir::Method::Get, false), (tc_ir::Method::Put, true)] {
-            assert_eq!(
-                cluster
-                    .decide_request(&decision, &[], method, has_body)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                tc_error::ErrorKind::Conflict
-            );
-
-            assert!(!cluster.participation.lock().contains_key(&id));
-        }
 
         assert_eq!(
             cluster

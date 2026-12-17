@@ -72,14 +72,14 @@ impl ProtocolAuthority {
 
 #[derive(Clone)]
 pub(crate) struct TxnConfig {
-    protocol: ProtocolAuthority,
+    protocol: Arc<ProtocolAuthority>,
     workspace: Workspace,
     resources: crate::HostResources,
 }
 
 impl TxnConfig {
     pub(crate) fn new(
-        authority: ProtocolAuthority,
+        authority: Arc<ProtocolAuthority>,
         workspace: Workspace,
         resources: crate::HostResources,
     ) -> Self {

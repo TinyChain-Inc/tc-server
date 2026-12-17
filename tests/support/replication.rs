@@ -1,78 +1,87 @@
 use super::*;
 
+pub(crate) fn test_replica(name: &str) -> Replica {
+    let actor = crate::auth::Actor::new(name.to_string(), rjwt::AlgKind::Falcon512).unwrap();
+    Replica::new(
+        "http://replica.invalid".into(),
+        "/replica".parse().unwrap(),
+        name.to_owned(),
+        actor.verifying_key(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
-async fn fanout_interprets_failures_in_endpoint_order() {
-    let peers = std::collections::BTreeSet::from(["a".to_string(), "b".to_string()]);
-    let result = fanout_attempt(&peers, |peer| async move {
+async fn replica_writes_require_the_requested_votes_and_preserve_error_precedence() {
+    let peers = BTreeSet::from(["a".to_string(), "b".to_string()]);
+    let result = failed_writes(&peers, peers.len(), |peer| async move {
         if peer == "a" {
             tokio::task::yield_now().await;
         }
 
         Ok(Err(TCError::bad_gateway(peer)))
     })
+    .await;
+
+    assert_eq!(result.unwrap_err().message(), "a");
+
+    let failed = failed_writes(&peers, 1, |peer| async move {
+        Ok(if peer == "a" {
+            Ok(())
+        } else {
+            Err(TCError::bad_gateway(peer))
+        })
+    })
     .await
-    .expect("fanout");
+    .unwrap();
 
-    assert_eq!(result.complete().expect_err("failure").message(), "a");
-}
+    assert_eq!(failed, BTreeSet::from(["b"]));
 
-#[test]
-fn fanout_derives_replica_evictions_only_from_a_strict_majority() {
-    let majority = Fanout {
-        outcomes: std::collections::BTreeMap::from([
-            ("a".to_string(), Ok(())),
-            ("b".to_string(), Err(TCError::bad_gateway("b"))),
-        ]),
-    }
-    .strict_majority()
-    .expect("local host and one peer form a strict majority of three");
+    let peers = BTreeSet::from(["a".to_string(), "b".to_string(), "c".to_string()]);
+    let tie = failed_writes(&peers, 2, |peer| async move {
+        Ok(if peer == "a" {
+            Ok(())
+        } else {
+            Err(TCError::bad_gateway(peer))
+        })
+    })
+    .await;
 
-    assert_eq!(
-        majority.delivered(),
-        &std::collections::BTreeSet::from(["a".to_string()])
-    );
-
-    assert_eq!(
-        majority.failed(),
-        &std::collections::BTreeSet::from(["b".to_string()])
-    );
-
-    let tie = Fanout {
-        outcomes: std::collections::BTreeMap::from([
-            ("a".to_string(), Ok(())),
-            ("b".to_string(), Err(TCError::bad_gateway("b"))),
-            ("c".to_string(), Err(TCError::bad_gateway("c"))),
-        ]),
-    };
-
-    assert!(tie.strict_majority().is_err());
+    assert!(tie.is_err());
 
     let pressure = tc_error::Pressure::new(
-        pathlink::path_label(&["host", "resource", "request"]).to_string(),
+        "/host/resource/request",
         tc_error::PressureReason::Saturated,
     );
 
-    let busy = TCError::resource_unavailable("peer busy", pressure);
-    for conflict in [false, true] {
-        let mut outcomes = std::collections::BTreeMap::from([
-            ("a".into(), Ok(())),
-            ("b".into(), Err(busy.clone())),
-        ]);
+    let busy = TCError::resource_unavailable("peer busy", pressure.clone());
+    for failure in [busy, TCError::payload_too_large("too large", pressure)] {
+        let failed = failed_writes(&peers, 2, |peer| {
+            let failure = &failure;
+            async move {
+                Ok(if peer == "b" {
+                    Err(failure.clone())
+                } else {
+                    Ok(())
+                })
+            }
+        })
+        .await
+        .unwrap_err();
 
-        if conflict {
-            outcomes.insert("c".into(), Err(TCError::conflict("write conflict")));
-        }
-
-        let error = Fanout { outcomes }
-            .strict_majority()
-            .err()
-            .expect("stop the write");
-
-        if conflict {
-            assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
-        } else {
-            assert_eq!(error.code(), busy.code());
-            assert_eq!(error.pressure(), busy.pressure());
-        }
+        assert_eq!(failed.code(), failure.code());
+        assert_eq!(failed.pressure(), failure.pressure());
     }
+
+    let conflict = failed_writes(&peers, 2, |peer| async move {
+        Ok(Err(if peer == "c" {
+            TCError::conflict("write conflict")
+        } else {
+            TCError::new(tc_error::ErrorKind::Unavailable, "busy")
+        }))
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(conflict.code(), tc_error::ErrorKind::Conflict);
 }

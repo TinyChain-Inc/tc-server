@@ -107,9 +107,9 @@ impl HostStorage {
         };
 
         let (classes, libraries, services) = tokio::try_join!(
-            txfs::Dir::load(classes),
-            txfs::Dir::load(libraries),
-            txfs::Dir::load(services),
+            txfs::Dir::load_owned(classes),
+            txfs::Dir::load_owned(libraries),
+            txfs::Dir::load_owned(services),
         )
         .map_err(TCError::from)?;
 

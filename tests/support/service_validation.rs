@@ -7,7 +7,7 @@ use tc_value::class::NativeClass;
 use super::*;
 
 #[test]
-fn declarations_and_replicated_methods_fail_before_storage_allocation() {
+fn invalid_declarations_and_external_writes_fail_before_storage_allocation() {
     const IDENTITY: PathLabel = path_label(&["service", "test", "native", "1.0.0"]);
 
     const OTHER: PathLabel = path_label(&["service", "test", "other", "1.0.0"]);
@@ -62,19 +62,20 @@ fn declarations_and_replicated_methods_fail_before_storage_allocation() {
         assert!(validate(&identity, &definition(value)).is_err());
     }
 
-    let external = Scalar::from(OpDef::Put((
-        "key".parse().unwrap(),
-        "value".parse().unwrap(),
-        vec![(
-            "write".parse().unwrap(),
-            Scalar::from(TCRef::Op(OpRef::Put((
-                Subject::Link(Link::from(OTHER).append(label("data"))),
-                Scalar::default(),
-                Scalar::default(),
-            )))),
-        )],
-    )));
+    let target = Subject::Link(Link::from(OTHER).append(label("data")));
+    for call in [
+        OpRef::Put((target.clone(), Scalar::default(), Scalar::default())),
+        OpRef::Post((target.clone(), Map::new())),
+        OpRef::Delete((target, Scalar::default())),
+    ] {
+        let external = Scalar::from(OpDef::Put((
+            "key".parse().unwrap(),
+            "value".parse().unwrap(),
+            vec![("write".parse().unwrap(), Scalar::from(TCRef::Op(call)))],
+        )));
 
-    assert!(validate(&identity, &definition(external)).is_err());
+        assert!(validate(&identity, &definition(external)).is_err());
+    }
+
     assert!(validate(&identity, &definition(Value::from("literal").into())).is_ok());
 }

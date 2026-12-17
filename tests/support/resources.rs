@@ -3,36 +3,33 @@ use super::*;
 #[tokio::test]
 async fn admission_waits_and_recovers_after_release() {
     let capacity = Capacity::new("/host/resource/test", 1);
-    let first = capacity
-        .clone()
-        .acquire(Deadline::after(Duration::from_secs(1)))
-        .await
-        .unwrap();
+    let reserve = Capacity::new("/host/resource/reserve", 1);
+    let deadline = Deadline::after(Duration::from_secs(1));
+    let first = capacity.acquire(deadline).await.unwrap();
+    let _busy = reserve.acquire(deadline).await.unwrap();
 
-    let waiting = capacity
-        .clone()
-        .acquire(Deadline::after(Duration::from_secs(1)));
+    let waiting = capacity.acquire_with(&reserve, deadline);
 
     tokio::pin!(waiting);
     assert!(futures::poll!(&mut waiting).is_pending());
     drop(first);
-    let second = waiting.await.unwrap();
-    assert_eq!(capacity.snapshot().in_flight, 1);
+    let (second, used_reserve) = waiting.await.unwrap();
+    assert!(!used_reserve);
+
+    assert_eq!(capacity.limit - capacity.semaphore.available_permits(), 1);
     drop(second);
-    assert_eq!(capacity.snapshot().in_flight, 0);
+    assert_eq!(capacity.limit - capacity.semaphore.available_permits(), 0);
 }
 
 #[tokio::test]
 async fn admission_rejects_at_deadline() {
     let capacity = Capacity::new("/host/resource/test", 1);
-    let _first = capacity
-        .clone()
+    let first = capacity
         .acquire(Deadline::after(Duration::from_secs(1)))
         .await
         .unwrap();
 
     let result = capacity
-        .clone()
         .acquire(Deadline::after(Duration::from_millis(1)))
         .await;
 
@@ -42,7 +39,24 @@ async fn admission_rejects_at_deadline() {
 
     assert_eq!(err.code(), tc_error::ErrorKind::Unavailable);
     assert_eq!(err.pressure().unwrap().resource(), "/host/resource/test");
-    assert_eq!(capacity.snapshot().rejection_count, 1);
+    assert_eq!(capacity.rejection_count.load(Ordering::Relaxed), 1);
+
+    // Both the permit and the timeout are ready when the waiter resumes.
+    let deadline = Deadline::after(Duration::from_millis(20));
+    let waiting = capacity.acquire(deadline);
+    tokio::pin!(waiting);
+
+    assert!(futures::poll!(&mut waiting).is_pending());
+    tokio::time::sleep_until(deadline.instant()).await;
+    drop(first);
+    assert!(waiting.await.is_err());
+    assert!(capacity.acquire(deadline).await.is_err());
+
+    assert_eq!(capacity.limit - capacity.semaphore.available_permits(), 0);
+    let _permit = capacity
+        .acquire(Deadline::after(Duration::from_secs(1)))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -63,6 +77,13 @@ async fn application_byte_admission_is_shared_and_released() {
     );
 
     drop(first);
+    assert!(
+        resources
+            .admit_application_bytes(4, Deadline::at(Instant::now()))
+            .await
+            .is_err()
+    );
+
     let _released = resources
         .admit_application_bytes(4, Deadline::after(Duration::from_secs(1)))
         .await

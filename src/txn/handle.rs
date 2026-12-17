@@ -1,17 +1,30 @@
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::{
+    fmt,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use pathlink::Link;
 use tc_error::{TCError, TCResult};
-use tc_ir::{IntoView, Transaction, TxnId};
-use tokio::sync::{mpsc, oneshot};
+use tc_ir::{IntoView, Method, Transact, Transaction, TxnId};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use umask::Mode;
 
-use crate::Claim;
-use crate::auth::{AuthContext, SignedToken};
+use super::{Principal, token::Authority};
+use crate::{
+    Claim,
+    auth::{AuthContext, SignedToken},
+    cluster::{Membership, Participation},
+};
+
+mod gateway;
 
 fn execution_unavailable(message: impl std::fmt::Display) -> TCError {
     TCError::resource_unavailable(
@@ -20,32 +33,32 @@ fn execution_unavailable(message: impl std::fmt::Display) -> TCError {
     )
 }
 
-#[derive(Clone)]
-enum ExecutionScope {
-    Host,
-    Application(Arc<crate::txn::DependencyScope>),
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Origin {
+    Request,
+    Participant,
+    Recovery,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct ClaimContext(Option<(Arc<SignedToken>, Arc<super::ProtocolSnapshot>)>);
+// Branches share the request's cutoff lease. Only a local decision that
+// actually suspends needs a task which can outlive its delivery future.
+struct Activity {
+    _call: TaskTrackerToken,
+    applications: OnceLock<TaskTracker>,
+}
 
-impl ClaimContext {
-    pub(super) fn verified(
-        id: TxnId,
-        token: Arc<SignedToken>,
-    ) -> TCResult<(Self, Arc<super::ProtocolSnapshot>)> {
-        let snapshot = Arc::new(super::validate_signed_token(id, &token)?);
-        Ok((Self(Some((token, Arc::clone(&snapshot)))), snapshot))
-    }
+// Once application starts, interruption leaves the local outcome uncertain.
+struct LocalDecision<'a> {
+    txn: &'a TxnHandle,
+    armed: bool,
+}
 
-    fn snapshot(&self) -> Option<Arc<super::ProtocolSnapshot>> {
-        self.0.as_ref().map(|(_, snapshot)| Arc::clone(snapshot))
-    }
-
-    pub(super) fn is_rollback(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|(_, claims)| claims.decision == Some(super::TransactionOutcome::Rollback))
+impl Drop for LocalDecision<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.txn
+                .fatal_recovery("local transaction application interrupted");
+        }
     }
 }
 
@@ -58,18 +71,17 @@ pub struct TxnHandle {
     id: TxnId,
     server: super::TxnServer,
     kernel: Arc<crate::kernel::KernelInner>,
-    scope: ExecutionScope,
-    auth_context: Option<AuthContext>,
-    protocol_claims: Arc<parking_lot::Mutex<ClaimContext>>,
-    autocommit: bool,
-    pub(super) recovering: bool,
+    scope: Option<Arc<crate::txn::DependencyScope>>,
+    auth_context: Option<Arc<AuthContext>>,
+    protocol_claims: Arc<parking_lot::Mutex<Option<Arc<Authority>>>>,
+    origin: Origin,
     read_only: bool,
-    participant: Option<Arc<crate::cluster::Participation>>,
-    workspace_path: Vec<String>,
+    write_scope: Option<Arc<super::DependencyScope>>,
+    participant: Option<Arc<Participation>>,
     deadline: crate::Deadline,
-    expires: tokio::time::Instant,
-    cutoff: tokio::time::Instant,
-    activity: Arc<[tokio_util::task::task_tracker::TaskTrackerToken]>,
+    expires: Instant,
+    cutoff: Instant,
+    activity: Arc<Activity>,
     graph_admitted: bool,
     execution_budget: Arc<AtomicUsize>,
     execution_depth: usize,
@@ -84,7 +96,7 @@ impl TxnHandle {
 
     /// Apply host policy only to locally classified storage failures.
     pub(crate) fn storage_error(&self, error: tc_error::TCError) -> tc_error::TCError {
-        if error.requires_recovery() && !self.recovering {
+        if error.requires_recovery() && self.origin != Origin::Recovery {
             self.fatal_recovery(format!(
                 "live storage integrity failure: {error}; causes: {:?}",
                 error.causes()
@@ -99,42 +111,34 @@ impl TxnHandle {
         id: TxnId,
         server: super::TxnServer,
         kernel: Arc<crate::kernel::KernelInner>,
-        context: Option<(&AuthContext, bool, ClaimContext)>,
-        autocommit: bool,
-        (expires, cutoff): (tokio::time::Instant, tokio::time::Instant),
-        activity: tokio_util::task::task_tracker::TaskTrackerToken,
+        context: Option<(AuthContext, bool, Option<Arc<Authority>>)>,
+        origin: Origin,
+        (expires, cutoff, deadline): (Instant, Instant, crate::Deadline),
+        activity: TaskTrackerToken,
     ) -> Self {
-        let (mut auth_context, read_only, claims) = context
-            .map(|(auth, read_only, claims)| (Some(auth.clone()), read_only, claims))
+        let (auth_context, read_only, claims) = context
+            .map(|(auth, read_only, claims)| (Some(auth), read_only, claims))
             .unwrap_or_default();
-
-        if let Some(context) = auth_context.as_mut() {
-            context.take_signed();
-        }
-
-        let until = if claims.is_rollback() {
-            cutoff
-        } else {
-            expires
-        };
 
         Self {
             id,
             server: server.clone(),
             kernel,
-            scope: ExecutionScope::Host,
-            auth_context,
+            scope: None,
+            auth_context: auth_context.map(Arc::new),
             protocol_claims: Arc::new(parking_lot::Mutex::new(claims)),
             // Returning to the owning host does not turn a dependency into its caller.
-            autocommit,
-            recovering: false,
+            origin,
             read_only,
+            write_scope: None,
             participant: None,
-            workspace_path: Vec::new(),
-            deadline: crate::Deadline::at(server.resources().deadline().instant().min(until)),
+            deadline,
             expires,
             cutoff,
-            activity: Arc::from([activity]),
+            activity: Arc::new(Activity {
+                _call: activity,
+                applications: OnceLock::new(),
+            }),
             graph_admitted: false,
             execution_budget: Arc::new(AtomicUsize::new(
                 server.resources().limits().execution.max_op_invocations,
@@ -145,17 +149,24 @@ impl TxnHandle {
     }
 
     /// A retained capability delays materialization, not its fixed expiry.
-    pub fn check_active(&self) -> tc_error::TCResult<()> {
-        if self.expires <= tokio::time::Instant::now() {
+    pub(crate) fn check_active(&self) -> tc_error::TCResult<()> {
+        if self.expires <= Instant::now() {
             Err(TCError::conflict("transaction has expired"))
         } else {
             Ok(())
         }
     }
 
+    pub(crate) fn check_scope(&self, deadline: crate::Deadline) -> TCResult<()> {
+        self.check_active()?;
+        deadline.check()
+    }
+
     pub(crate) fn check_request(&self) -> TCResult<()> {
-        let now = tokio::time::Instant::now();
-        if now < self.expires || (now < self.cutoff && self.protocol_claims.lock().is_rollback()) {
+        let now = Instant::now();
+        if now < self.expires
+            || (now < self.cutoff && self.decision() == Some(super::TransactionOutcome::Rollback))
+        {
             Ok(())
         } else {
             Err(TCError::conflict("transaction has expired"))
@@ -164,17 +175,15 @@ impl TxnHandle {
 
     /// Acquire an owned view within the projection budget and fixed expiry.
     /// Adapters retain the same budget through encoding and foreign conversion.
-    pub async fn view(
+    pub(crate) async fn view(
         &self,
         state: crate::State,
         deadline: crate::Deadline,
     ) -> tc_error::TCResult<tc_state::StateView> {
-        self.check_active()?;
-        deadline.check()?;
+        self.check_scope(deadline)?;
         state.check_depth()?;
-        let view = state.into_view(self.clone()).await?;
-        self.check_active()?;
-        deadline.check()?;
+        let view = deadline.run(state.into_view(self.clone())).await?;
+        self.check_scope(deadline)?;
         Ok(view)
     }
 
@@ -183,111 +192,125 @@ impl TxnHandle {
         crate::Deadline::at(self.expires)
     }
 
-    pub(crate) fn retain_source(&mut self, source: &Self) -> tc_error::TCResult<()> {
-        self.check_active()?;
-        source.check_active()?;
-        let mut activity: Option<Vec<_>> = None;
-        for token in source.activity.iter() {
-            if !activity
-                .as_deref()
-                .unwrap_or(&self.activity)
-                .iter()
-                .any(|retained| {
-                    tokio_util::task::TaskTracker::ptr_eq(
-                        retained.task_tracker(),
-                        token.task_tracker(),
-                    )
-                })
-            {
-                let activity = activity.get_or_insert_with(|| self.activity.to_vec());
-                if activity.len() >= self.execution_limits().max_op_invocations {
-                    return Err(execution_unavailable(
-                        "retained transaction capability limit exceeded",
-                    ));
-                }
-
-                activity.push(token.clone());
-            }
-        }
-
-        // Retain only flat tokens, never another handle or its Kernel ownership.
-        if let Some(activity) = activity {
-            self.activity = activity.into();
-        }
-
-        self.expires = self.expires.min(source.expires);
-        self.deadline = crate::Deadline::at(self.deadline.instant().min(self.expires));
-        Ok(())
-    }
-
-    pub(crate) fn protocol_snapshot(&self) -> Option<Arc<super::ProtocolSnapshot>> {
-        self.protocol_claims.lock().snapshot()
+    pub(crate) fn decision(&self) -> Option<super::TransactionOutcome> {
+        self.protocol_claims
+            .lock()
+            .as_ref()
+            .and_then(|claims| claims.decision)
     }
 
     pub(crate) fn is_locked(&self) -> bool {
-        self.protocol_snapshot().is_some_and(|claims| claims.locked)
+        self.decision().is_some()
     }
 
-    pub(crate) fn leader(&self, path: &pathlink::PathBuf) -> Option<(String, String)> {
-        self.protocol_snapshot()
-            .and_then(|claims| claims.leaders.get(path).cloned())
+    pub(crate) fn led_by(&self, path: &pathlink::PathBuf, host: &Link, actor: &str) -> bool {
+        self.protocol_claims.lock().as_ref().is_some_and(|claims| {
+            claims
+                .leader(path)
+                .is_some_and(|leader| &leader.0 == host && leader.1 == actor)
+        })
+    }
+
+    pub(crate) fn resource_authority(
+        &self,
+        path: &pathlink::PathBuf,
+        decision: Option<super::TransactionOutcome>,
+    ) -> TCResult<(Principal, Option<Principal>)> {
+        let claims = self.protocol_claims.lock();
+        let (owner, leader) = claims
+            .as_ref()
+            .ok_or_else(|| TCError::unauthorized("missing transaction authority"))?
+            .authority(path, decision)?;
+
+        Ok((Arc::clone(owner), leader.cloned()))
+    }
+
+    pub(crate) fn decision_visited(
+        &self,
+        path: &pathlink::PathBuf,
+        leader: &(Link, String),
+    ) -> bool {
+        self.protocol_claims
+            .lock()
+            .as_ref()
+            .is_some_and(|claims| claims.visited(leader, path))
     }
 
     #[cfg(feature = "http-client")]
-    pub(crate) fn claim_owner(&self) -> tc_error::TCResult<()> {
+    pub(crate) fn claim_owner(&self) -> TCResult<Arc<SignedToken>> {
         let mut claims = self.protocol_claims.lock();
-        if claims.0.is_none() {
-            self.extend_claims(
-                &mut claims,
-                self.server.protocol_authority(),
-                crate::auth::wire_claim(Claim::new(
-                    crate::uri::transaction_path(self.id)
-                        .parse()
-                        .expect("transaction path"),
-                    umask::USER_EXEC,
-                )),
-            )?;
-        }
+        self.extend_claims(
+            &mut claims,
+            self.server.protocol_authority(),
+            crate::auth::wire_claim(Claim::new(
+                crate::uri::transaction_path(self.id).into(),
+                umask::USER_EXEC,
+            )),
+        )?;
 
-        Ok(())
+        Ok(Arc::clone(claims.as_ref().expect("signed owner").token()))
     }
 
-    pub(crate) async fn adopt_claims(&self, raw: &str) -> tc_error::TCResult<Self> {
-        let mut auth = self.server.verifier().verify(raw.to_owned()).await?;
+    pub(crate) fn adopt_claims(
+        &self,
+        peer: &crate::replication::Replica,
+        resource: Option<&pathlink::PathBuf>,
+        mut auth: AuthContext,
+    ) -> TCResult<Self> {
+        self.check_scope(self.deadline)?;
         let signed = auth
             .take_signed()
             .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
 
-        let (next, claims) = ClaimContext::verified(self.id, signed)?;
-        let mut current = self.protocol_claims.lock();
-        let previous = current.snapshot();
-        if claims.locked || previous.as_ref().is_some_and(|claims| claims.locked) {
-            return Err(TCError::unauthorized(
-                "bootstrap requires unlocked authority",
-            ));
+        let claims = Authority::verified(self.id, signed)?;
+        let valid = if let Some(path) = resource {
+            let (owner, leader) = claims.authority(path, None)?;
+            let local = self.server.protocol_authority();
+            auth.claims.len() == 2
+                && &owner.0 == local.host()
+                && owner.1 == local.actor_id()
+                && leader
+                    .is_some_and(|leader| &leader.0 == peer.host() && leader.1 == peer.actor_id())
+        } else {
+            auth.claims.len() == 1 && claims.initial_owner(peer.host(), peer.actor_id())
+        };
+
+        if !valid {
+            return Err(TCError::unauthorized("invalid bootstrap authority"));
         }
 
-        if previous.is_some_and(|previous| previous.owner != claims.owner) {
+        if self
+            .protocol_claims
+            .lock()
+            .as_ref()
+            .is_some_and(|previous| previous.decision.is_some() || previous.owner != claims.owner)
+        {
             return Err(TCError::unauthorized(
                 "bootstrap changed transaction ownership",
             ));
         }
 
+        self.kernel.check_auth_policy(&auth)?;
+        self.register_peer_identity(peer)?;
         let mut txn = self.clone();
         txn.read_only |= claims.read_only;
-        *current = next;
-        txn.auth_context = Some(auth);
+        txn.protocol_claims = Arc::new(parking_lot::Mutex::new(Some(Arc::new(claims))));
+        txn.auth_context = Some(Arc::new(auth));
         Ok(txn)
     }
 
     pub(crate) fn owns_invocation(&self) -> bool {
-        self.autocommit
-            && self.protocol_snapshot().is_some_and(|claims| {
-                claims.owner
-                    == Some((
-                        self.server.protocol_authority().host().to_string(),
-                        self.server.protocol_authority().actor_id().to_string(),
-                    ))
+        self.protocol_claims
+            .lock()
+            .as_ref()
+            .is_some_and(|claims| self.owns_claims(claims))
+    }
+
+    fn owns_claims(&self, claims: &Authority) -> bool {
+        let authority = self.server.protocol_authority();
+        self.origin == Origin::Request
+            && claims.owner.as_deref().is_some_and(|(host, actor)| {
+                authority.host() == host && actor == authority.actor_id()
             })
     }
 
@@ -295,118 +318,100 @@ impl TxnHandle {
         &self,
         path: &pathlink::PathBuf,
         authority: &crate::ProtocolAuthority,
-    ) -> tc_error::TCResult<()> {
+    ) -> TCResult<()> {
         let mut claims = self.protocol_claims.lock();
-        let snapshot = claims.snapshot();
-        if snapshot.as_ref().is_some_and(|snapshot| snapshot.locked) {
-            return Err(TCError::conflict("a locked transaction cannot accept work"));
-        }
-
-        if snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.leaders.get(path))
-            .is_none()
-        {
-            let mut grants = std::collections::BTreeMap::new();
-            let ownerless = snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.owner.as_ref())
-                .is_none();
-            if ownerless {
-                grants.insert(
-                    crate::uri::transaction_path(self.id)
-                        .parse()
-                        .expect("transaction path"),
-                    u32::from(umask::USER_EXEC),
-                );
+        let ownerless = if let Some(claims) = claims.as_ref() {
+            if claims.decision.is_some() {
+                return Err(TCError::conflict("a locked transaction cannot accept work"));
             }
-            grants.insert(path.clone(), u32::from(umask::USER_EXEC));
 
-            self.extend_claims(&mut claims, authority, grants)?;
+            if claims.leader(path).is_some() {
+                return Ok(());
+            }
+
+            false
+        } else {
+            true
+        };
+
+        let mut grants = std::collections::BTreeMap::new();
+        if ownerless {
+            grants.insert(
+                crate::uri::transaction_path(self.id),
+                u32::from(umask::USER_EXEC),
+            );
         }
 
-        Ok(())
+        grants.insert(path.clone(), u32::from(umask::USER_EXEC));
+        self.extend_claims(&mut claims, authority, grants).map(drop)
     }
 
-    pub(crate) fn lock_coordinator(
+    pub(crate) async fn coordinate(&self, outcome: super::TransactionOutcome) -> TCResult<()> {
+        let Some(coordinator) = self.select_coordinator(outcome)? else {
+            return Ok(());
+        };
+
+        self.decide_local(&coordinator.into(), outcome).await
+    }
+
+    fn select_coordinator(
         &self,
         outcome: super::TransactionOutcome,
-        automatic: bool,
-    ) -> tc_error::TCResult<Option<pathlink::PathBuf>> {
+    ) -> TCResult<Option<pathlink::PathBuf>> {
         let mut claims = self.protocol_claims.lock();
-        if automatic && !self.autocommit {
+        let Some(authority) = claims.as_ref().filter(|claims| self.owns_claims(claims)) else {
             return Ok(None);
-        }
+        };
 
-        let snapshot = claims.snapshot();
-
-        let authority = self.server.protocol_authority();
-        let owns = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.owner.as_ref())
-            .is_some_and(|(host, actor)| {
-                authority.host() == host.as_str() && actor == authority.actor_id()
-            });
-
-        if automatic {
-            let Some(snapshot) = &snapshot else {
-                return Ok(None);
-            };
-
-            if !owns || snapshot.coordinator.is_none() || (!outcome.commits() && snapshot.locked) {
-                return Ok(None);
-            }
-        }
-
-        let snapshot =
-            snapshot.ok_or_else(|| TCError::conflict("cannot decide an ownerless transaction"))?;
-
-        if snapshot
+        if authority
             .decision
             .is_some_and(|selected| selected != outcome)
         {
             return Err(TCError::conflict("inconsistent transaction decision"));
         }
 
-        let coordinator = snapshot
-            .coordinator
-            .clone()
-            .ok_or_else(|| TCError::conflict("transaction has no resource coordinator"))?;
+        let Some(coordinator) = authority.coordinator.clone() else {
+            return Ok(None);
+        };
 
-        if !owns {
-            return Err(TCError::unauthorized(
-                "only the transaction-owning resource may coordinate a decision",
-            ));
+        if authority.decision.is_some() {
+            return Ok(None);
         }
 
-        if !snapshot.locked {
-            self.extend_claims(
-                &mut claims,
-                authority,
-                crate::auth::wire_claim(Claim::new(
-                    crate::uri::transaction_path(self.id)
-                        .parse()
-                        .expect("transaction path"),
-                    if outcome.commits() {
-                        umask::USER_WRITE
-                    } else {
-                        umask::USER_READ | umask::USER_WRITE
-                    },
-                )),
-            )?;
-        }
+        self.extend_claims(
+            &mut claims,
+            self.server.protocol_authority(),
+            crate::auth::wire_claim(Claim::new(
+                crate::uri::transaction_path(self.id).into(),
+                if outcome.commits() {
+                    umask::USER_WRITE
+                } else {
+                    umask::USER_READ | umask::USER_WRITE
+                },
+            )),
+        )?;
 
         Ok(Some(coordinator))
     }
 
-    pub(crate) fn read_only(&self) -> Self {
-        let mut txn = self.clone();
-        txn.read_only = true;
-        txn
+    pub(crate) fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub(crate) fn is_unclaimed_read(&self) -> bool {
+        self.read_only
+            && self.origin == Origin::Request
+            && self.scope.is_none()
+            && self.protocol_claims.lock().is_none()
     }
 
     pub(crate) fn check_write(&self) -> tc_error::TCResult<()> {
         self.check_active()?;
+        self.require_writable()
+    }
+
+    fn require_writable(&self) -> TCResult<()> {
         if self.read_only {
             Err(TCError::unauthorized(
                 "GET execution cannot mutate resources",
@@ -416,10 +421,15 @@ impl TxnHandle {
         }
     }
 
-    pub(crate) fn for_resource(&self, participant: Arc<crate::cluster::Participation>) -> Self {
+    // The exact cluster holds the call token only for the duration of dispatch.
+    pub(crate) fn enter_resource(
+        &self,
+        participant: Arc<Participation>,
+    ) -> TCResult<(Self, TaskTrackerToken)> {
+        let call = participant.admit()?;
         let mut txn = self.clone();
         txn.participant = Some(participant);
-        txn
+        Ok((txn, call))
     }
 
     pub(crate) fn register_peer_identity(
@@ -429,10 +439,47 @@ impl TxnHandle {
         self.kernel.register_peer_identity(replica)
     }
 
-    pub(crate) fn record_dependency(&self, target: Link) -> tc_error::TCResult<()> {
+    fn participation(&self) -> TCResult<&Participation> {
         self.participant
-            .as_ref()
-            .ok_or_else(|| TCError::conflict("dependency has no resource owner"))?
+            .as_deref()
+            .ok_or_else(|| TCError::conflict("no active resource owner"))
+    }
+
+    pub(crate) fn hold_membership(&self) -> TCResult<Membership<'_>> {
+        self.participation()?.write()
+    }
+
+    pub(crate) fn edit_membership(&self) -> TCResult<Membership<'_>> {
+        self.participation()?.try_edit()
+    }
+
+    pub(crate) async fn reserve_descendants<F: Future<Output = TCResult<()>>>(
+        &self,
+        reserve: impl FnOnce() -> F,
+    ) -> TCResult<()> {
+        self.participation()?.reserve_descendants(reserve).await
+    }
+
+    pub(crate) async fn invoke_local<'a>(
+        &self,
+        callee: &'a Self,
+        handler: Box<dyn tc_ir::Handler<'a, crate::State> + 'a>,
+        method: Method,
+        body: Option<crate::State>,
+    ) -> TCResult<crate::State> {
+        // A recursive call on the same resource already shares its decision.
+        if method != Method::Get
+            && self.scope.is_some()
+            && !std::ptr::eq(self.participation()?, callee.participation()?)
+        {
+            self.record_dependency(callee.application_scope()?.identity())?;
+        }
+
+        crate::kernel::invoke_handler(handler, callee, method, body).await
+    }
+
+    fn record_dependency(&self, target: &Link) -> TCResult<()> {
+        self.participation()?
             .enlist(target, self.execution_limits().max_graph_edges)
     }
 
@@ -442,7 +489,10 @@ impl TxnHandle {
         let claims = self.protocol_claims.lock().clone();
         txn.protocol_claims = Arc::new(parking_lot::Mutex::new(claims));
 
-        txn.autocommit = false;
+        if txn.origin == Origin::Request {
+            txn.origin = Origin::Participant;
+        }
+
         txn
     }
 
@@ -451,26 +501,25 @@ impl TxnHandle {
         path: &pathlink::PathBuf,
         outcome: super::TransactionOutcome,
     ) -> tc_error::TCResult<Self> {
-        let snapshot = self
-            .protocol_snapshot()
-            .ok_or_else(|| TCError::unauthorized("missing decision authority"))?;
-
-        if !snapshot.locked
-            || snapshot
-                .decision
-                .is_some_and(|previous| previous != outcome)
+        let branch = self.branch();
         {
-            return Err(TCError::conflict("inconsistent transaction decision"));
+            let claims = branch.protocol_claims.lock();
+            let claims = claims
+                .as_ref()
+                .ok_or_else(|| TCError::unauthorized("missing decision authority"))?;
+
+            if claims.decision != Some(outcome) {
+                return Err(TCError::conflict("inconsistent transaction decision"));
+            }
+
+            if claims.ancestry_len() >= self.execution_limits().max_execution_depth {
+                return Err(execution_unavailable(
+                    "transaction decision ancestry limit exceeded",
+                ));
+            }
         }
 
-        if snapshot.visited.len() >= self.execution_limits().max_execution_depth {
-            return Err(execution_unavailable(
-                "transaction decision ancestry limit exceeded",
-            ));
-        }
-
-        self.branch().grant(
-            self.server.protocol_authority(),
+        branch.grant(
             path.clone().into(),
             if outcome.commits() {
                 umask::USER_WRITE
@@ -485,33 +534,70 @@ impl TxnHandle {
         target: &Link,
         outcome: super::TransactionOutcome,
     ) -> tc_error::TCResult<()> {
-        let result = Box::pin(self.kernel.dispatch(self, target, outcome.method(), None)).await?;
+        self.check_request()?;
+        // A local dependency decision can recursively reach another resource.
+        Box::pin(self.kernel.decide(self, target, outcome))
+            .await
+            .map_err(|error| self.storage_error(error))
+    }
 
-        assert!(
-            result.is_none(),
-            "dependency decision returned an ordinary response"
-        );
+    pub(crate) async fn apply_local<T: Transact + 'static>(
+        &self,
+        resource: Arc<T>,
+        outcome: super::TransactionOutcome,
+    ) -> TCResult<()> {
+        self.deadline.check()?;
+        self.check_request()?;
+
+        let deadline = if outcome.commits() {
+            self.expiry_deadline()
+        } else {
+            self.deadline
+        };
+
+        let txn = self.clone();
+        let mut work = Box::pin(async move {
+            let mut application = LocalDecision {
+                txn: &txn,
+                armed: true,
+            };
+
+            let result = if outcome.commits() {
+                deadline.run(resource.commit(txn.id)).await
+            } else {
+                deadline.run(resource.rollback(&txn.id)).await
+            };
+
+            // A ready final poll can outlast the timer without yielding to it.
+            if let Err(error) = result.and_then(|()| deadline.check()) {
+                txn.fatal_recovery(format!(
+                    "local transaction application failed: {error}; causes: {:?}",
+                    error.causes()
+                ));
+            }
+
+            application.armed = false;
+        });
+
+        // The first poll starts application before delivery can be cancelled.
+        // If storage yields, the request worker owns completion through drain.
+        if futures::poll!(&mut work).is_pending() {
+            self.activity
+                .applications
+                .get_or_init(TaskTracker::new)
+                .spawn(work)
+                .await
+                .unwrap_or_else(|error| self.fatal_recovery(error));
+        }
 
         Ok(())
     }
 
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        let mut txn = self.clone();
-        txn.workspace_path.push(name.into());
-        txn
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        self.subcontext("tmp")
-            .subcontext(self.server.workspace().unique_name())
-    }
-
-    pub(crate) fn restrict_deadline(&self, deadline: crate::Deadline) -> Self {
-        let mut txn = self.clone();
-        if deadline.instant() < txn.deadline.instant() {
-            txn.deadline = deadline;
+    pub(crate) async fn drain_applications(&self) {
+        if let Some(applications) = self.activity.applications.get() {
+            applications.close();
+            applications.wait().await;
         }
-        txn
     }
 
     // Cleanup retains the original transaction and authority, but has its own
@@ -522,10 +608,12 @@ impl TxnHandle {
         txn
     }
 
+    #[cfg(any(feature = "http-client", feature = "wasm"))]
     pub(crate) fn request_body_limit(&self) -> usize {
         self.server.resources().limits().ingress.request_body_bytes
     }
 
+    #[cfg(feature = "http-client")]
     pub(crate) fn application_body_limit(&self) -> usize {
         self.server
             .resources()
@@ -534,30 +622,42 @@ impl TxnHandle {
             .application_body_bytes
     }
 
-    pub(crate) fn application_admission(&self) -> crate::resources::ApplicationAdmission {
-        self.server.resources().application_admission(self.deadline)
-    }
-
-    pub(crate) fn execution_limits(&self) -> crate::ExecutionLimits {
-        self.server.resources().limits().execution.clone()
+    pub(crate) fn execution_limits(&self) -> &crate::ExecutionLimits {
+        &self.server.resources().limits().execution
     }
 
     pub(crate) async fn admit_graph_op(
         &self,
-    ) -> tc_error::TCResult<crate::resources::CapacityPermit> {
+    ) -> tc_error::TCResult<tokio::sync::OwnedSemaphorePermit> {
         self.server.resources().admit_graph_op(self.deadline).await
     }
 
     pub(crate) async fn admit_outbound(
         &self,
-    ) -> tc_error::TCResult<crate::resources::CapacityPermit> {
-        self.deadline.check()?;
-        self.server.resources().admit_outbound(self.deadline).await
+    ) -> tc_error::TCResult<tokio::sync::OwnedSemaphorePermit> {
+        self.server
+            .resources()
+            .admit_outbound(self.deadline, self.is_locked())
+            .await
     }
 
     #[cfg(feature = "http-client")]
-    pub(crate) fn http_client(&self) -> &crate::http_client::HttpClient {
-        self.server.resources().http_client()
+    pub(crate) async fn send_http(
+        &self,
+        request: hyper::Request<Option<crate::http_client::WireUpload>>,
+        bound: usize,
+    ) -> TCResult<hyper::Response<hyper::Body>> {
+        use futures::TryStreamExt;
+
+        let request = request.map(|source| {
+            source.map(|(body, length)| (body.map_err(TCError::bad_gateway), length))
+        });
+
+        self.server
+            .resources()
+            .http_client()
+            .request(request, self.deadline, bound, std::convert::identity)
+            .await
     }
 
     pub(crate) fn deadline(&self) -> crate::Deadline {
@@ -575,8 +675,7 @@ impl TxnHandle {
     }
 
     async fn enter_execution(&self) -> tc_error::TCResult<Self> {
-        self.check_active()?;
-        self.deadline.check()?;
+        self.check_scope(self.deadline)?;
         let limits = &self.server.resources().limits().execution;
         if self.execution_depth >= limits.max_execution_depth {
             return Err(execution_unavailable(format!(
@@ -596,218 +695,153 @@ impl TxnHandle {
         Ok(txn)
     }
 
-    pub(crate) fn for_application(&self, scope: Arc<crate::txn::DependencyScope>) -> Self {
-        let mut txn = self.clone();
-        txn.scope = ExecutionScope::Application(scope);
-        txn
+    fn application_scope(&self) -> TCResult<&super::DependencyScope> {
+        self.scope.as_deref().ok_or_else(|| {
+            TCError::unauthorized("application dependency call has no execution scope")
+        })
     }
 
-    pub(crate) fn application_scope(&self) -> Option<&crate::txn::DependencyScope> {
-        match &self.scope {
-            ExecutionScope::Host => None,
-            ExecutionScope::Application(scope) => Some(scope),
+    pub(crate) fn for_application(
+        mut self,
+        scope: Arc<crate::txn::DependencyScope>,
+        method: Method,
+    ) -> Self {
+        // Class resolution and nested execution must preserve this restriction.
+        if self.write_scope.is_none() && scope.restricts_writes(method) {
+            self.write_scope = Some(Arc::clone(&scope));
         }
-    }
 
-    async fn class(
-        &self,
-        identity: &Link,
-    ) -> tc_error::TCResult<crate::cluster::Cluster<crate::class::Class>> {
-        self.kernel.resolve_class(self, identity).await
+        self.scope = Some(scope);
+        self
     }
 
     pub fn id(&self) -> TxnId {
         self.id
     }
 
-    pub(crate) fn has_claim(&self, link: &Link, required: Mode) -> bool {
-        let snapshot = self.protocol_snapshot();
-        let protocol_allows = if link.path()
-            == &crate::uri::transaction_path(self.id)
-                .parse::<pathlink::PathBuf>()
-                .expect("transaction path")
-        {
-            snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.owner.as_ref())
-                .is_some()
-                && required.has(umask::USER_EXEC)
-                && (!required.has(umask::USER_WRITE)
-                    || snapshot.as_ref().is_some_and(|snapshot| snapshot.locked))
-        } else {
-            snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.leaders.contains_key(link.path()))
-                && required == umask::USER_EXEC
-        };
-
-        protocol_allows
-            || self.auth_context.as_ref().is_some_and(|auth| {
-                auth.claims
-                    .iter()
-                    .any(|claim| claim.claim.allows(link, required))
-            })
-    }
-
     /// Forwarded work is authorized only by a verified claim for this exact resource.
     pub(crate) fn may_mutate(&self, identity: &Link, resource: &pathlink::PathBuf) -> bool {
-        if self.has_claim(identity, umask::USER_WRITE) {
+        let Some(auth) = self.auth_context() else {
+            return false;
+        };
+
+        if auth
+            .claims
+            .iter()
+            .any(|claim| claim.claim.allows(identity, umask::USER_WRITE))
+        {
             return true;
         }
 
-        !self.autocommit
-            && self.auth_context.as_ref().is_some_and(|auth| {
-                let leader = self.leader(resource);
+        self.origin != Origin::Request
+            && self.protocol_claims.lock().as_ref().is_some_and(|claims| {
+                let Some(leader) = claims.leader(resource) else {
+                    return false;
+                };
+
                 auth.claims.iter().any(|claim| {
                     claim.claim.mask == umask::USER_EXEC
                         && claim.claim.link.path() == resource
-                        && leader.as_ref().is_some_and(|(host, actor)| {
-                            host == &claim.host && actor == &claim.actor_id
-                        })
+                        && leader.0 == claim.host
+                        && leader.1 == claim.actor_id
                 })
             })
     }
 
     pub(crate) fn auth_context(&self) -> Option<&AuthContext> {
-        self.auth_context.as_ref()
+        self.auth_context.as_deref()
     }
 
-    pub(crate) fn raw_token(&self) -> Option<String> {
+    // Release the claim lock before delivering the signed token.
+    pub(crate) async fn with_bearer<T>(
+        &self,
+        send: impl AsyncFnOnce(&str) -> TCResult<T>,
+    ) -> TCResult<T> {
+        let token = self
+            .token()
+            .ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
+
+        send(token.jwt()).await
+    }
+
+    fn token(&self) -> Option<Arc<SignedToken>> {
         self.protocol_claims
             .lock()
-            .0
             .as_ref()
-            .map(|(token, _)| token.jwt().to_owned())
+            .map(|claims| Arc::clone(claims.token()))
     }
 
     #[cfg(feature = "http-client")]
     pub(crate) fn authorization_header(&self) -> Option<String> {
-        self.raw_token().map(|token| format!("Bearer {token}"))
+        self.token().map(|token| format!("Bearer {}", token.jwt()))
     }
 
-    pub(crate) async fn grant_claim(&self, claim: Claim) -> tc_error::TCResult<Self> {
+    pub(crate) fn grant_claim(mut self, claim: Claim) -> TCResult<Self> {
         let authority = self.server.protocol_authority();
         let permission = Claim::new(claim.link.path().clone().into(), claim.mask);
-        let mut txn = self.branch().grant(authority, claim.link, claim.mask)?;
-        let auth = txn
+        let mut grants = crate::auth::wire_claim(claim);
+        {
+            let mut claims = self.protocol_claims.lock();
+            if (self.read_only || permission.mask == umask::USER_READ)
+                && !claims.as_ref().is_some_and(|claims| claims.read_only)
+            {
+                grants.insert(
+                    crate::uri::transaction_path(self.id),
+                    umask::USER_READ.into(),
+                );
+            }
+
+            self.read_only |= self.extend_claims(&mut claims, authority, grants)?;
+        }
+
+        let auth = self
             .auth_context
             .take()
+            .map(Arc::unwrap_or_clone)
             .unwrap_or_else(|| AuthContext::new(authority.actor_id().to_string()));
 
-        txn.auth_context = Some(auth.with_claim(
+        self.auth_context = Some(Arc::new(auth.with_claim(
             authority.host().to_string(),
             authority.actor_id().to_string(),
             permission,
-        ));
+        )));
 
-        if self.read_only
-            && !txn
-                .protocol_snapshot()
-                .is_some_and(|snapshot| snapshot.read_only)
-        {
-            txn.grant(
-                authority,
-                crate::uri::transaction_path(self.id)
-                    .parse()
-                    .expect("transaction path"),
-                umask::USER_READ,
-            )
-        } else {
-            Ok(txn)
-        }
-    }
-
-    async fn context(
-        &self,
-    ) -> tc_error::TCResult<freqfs::DirLock<crate::storage::ApplicationBlock>> {
-        self.server
-            .workspace()
-            .transaction_child(self.id, &self.workspace_path)
-            .await
-            .map_err(|error| self.storage_error(error))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_claims(&self, claims: Vec<Claim>) -> Self {
-        let mut txn = self.clone();
-        txn.auth_context = Some(
-            claims
-                .into_iter()
-                .fold(AuthContext::new("test"), |context, claim| {
-                    context.with_claim("test".into(), "test".into(), claim)
-                }),
-        );
-        txn
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_signed_token(&self, token: SignedToken) -> tc_error::TCResult<Self> {
-        let (next, claims) = ClaimContext::verified(self.id, Arc::new(token))?;
-        let mut txn = self.clone();
-        txn.read_only |= claims.read_only;
-        *txn.protocol_claims.lock() = next;
-        Ok(txn)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lock_for_test(&self) -> tc_error::TCResult<Self> {
-        let authority = self.server.protocol_authority();
-        let txn = self.grant(
-            authority,
-            crate::uri::transaction_path(self.id)
-                .parse()
-                .expect("transaction path"),
-            umask::USER_WRITE,
-        )?;
-        Ok(txn)
+        Ok(self)
     }
 
     #[cfg(any(feature = "http-client", test))]
     pub(crate) fn with_auth_context(&self, auth_context: AuthContext) -> Self {
         let mut txn = self.clone();
-        txn.auth_context = Some(auth_context);
+        txn.auth_context = Some(Arc::new(auth_context));
         txn
     }
 
-    pub(super) fn grant(
-        &self,
-        authority: &crate::ProtocolAuthority,
-        resource: Link,
-        mode: Mode,
-    ) -> tc_error::TCResult<Self> {
-        let mut txn = self.clone();
-        let read_only = self.extend_claims(
+    fn grant(mut self, resource: Link, mode: Mode) -> tc_error::TCResult<Self> {
+        self.read_only |= self.extend_claims(
             &mut self.protocol_claims.lock(),
-            authority,
+            self.server.protocol_authority(),
             crate::auth::wire_claim(Claim::new(resource, mode)),
         )?;
 
-        txn.read_only |= read_only;
-        Ok(txn)
+        Ok(self)
     }
 
     fn extend_claims(
         &self,
-        claims: &mut ClaimContext,
+        claims: &mut Option<Arc<Authority>>,
         authority: &crate::ProtocolAuthority,
         grants: crate::auth::WireClaims,
     ) -> TCResult<bool> {
-        let signed = if let Some((token, _)) = &claims.0 {
-            authority
-                .extend((**token).clone(), grants, SystemTime::now())
-                .map_err(|error| TCError::unauthorized(error.to_string()))?
+        let next = if let Some(previous) = claims {
+            previous.extend(self.id, authority, grants)?
         } else {
-            authority.sign_until(self.server.bearer_expiry(self.id), grants)?
+            let signed = authority.sign_until(self.server.bearer_expiry(self.id), grants)?;
+            Authority::verified(self.id, Arc::new(signed))?
         };
 
-        let (next, snapshot) = ClaimContext::verified(self.id, Arc::new(signed))?;
-        *claims = next;
-        Ok(snapshot.read_only)
-    }
-
-    #[cfg(feature = "http-client")]
-    pub(crate) fn bearer_expiry(&self) -> SystemTime {
-        self.server.bearer_expiry(self.id)
+        let read_only = next.read_only;
+        *claims = Some(Arc::new(next));
+        Ok(read_only)
     }
 }
 
@@ -818,80 +852,22 @@ impl tc_collection::StorageContext for TxnHandle {
         TxnHandle::storage_error(self, error)
     }
 
-    fn context(
-        &self,
-    ) -> impl std::future::Future<Output = tc_error::TCResult<freqfs::DirLock<Self::File>>> + Send
-    {
-        TxnHandle::context(self)
-    }
+    async fn create_dir(&self) -> TCResult<freqfs::DirLock<Self::File>> {
+        self.check_scope(self.deadline)?;
+        let dir = self
+            .deadline
+            .run(self.server.workspace().create_dir(self.id))
+            .await
+            .map_err(|error| self.storage_error(error));
 
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        TxnHandle::subcontext(self, name)
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        TxnHandle::subcontext_unique(self)
+        self.check_scope(self.deadline)?;
+        dir
     }
 }
 
 impl Transaction for TxnHandle {
     fn id(&self) -> TxnId {
-        self.id
-    }
-}
-
-impl tc_state::Gateway for TxnHandle {
-    fn check_write(&self) -> tc_error::TCResult<()> {
-        TxnHandle::check_write(self)
-    }
-
-    async fn resolve_class(
-        &self,
-        identity: &Link,
-    ) -> tc_error::TCResult<(Arc<tc_state::ClassDef>, Self)> {
-        let class = self.class(identity).await?;
-        let class = class.state();
-        Ok((
-            Arc::clone(class.definition()),
-            self.for_application(class.scope()),
-        ))
-    }
-
-    async fn get(&self, target: Link, key: tc_ir::Scalar) -> tc_error::TCResult<crate::State> {
-        self.kernel
-            .get(target, self.clone(), key)
-            .await
-            .map_err(|error| self.storage_error(error))
-    }
-
-    async fn put(
-        &self,
-        target: Link,
-        key: tc_ir::Scalar,
-        value: crate::State,
-    ) -> tc_error::TCResult<()> {
-        self.kernel
-            .put(target, self.clone(), key, value)
-            .await
-            .map_err(|error| self.storage_error(error))
-    }
-
-    async fn post(
-        &self,
-        target: Link,
-        params: tc_ir::Map<crate::State>,
-    ) -> tc_error::TCResult<crate::State> {
-        self.kernel
-            .post(target, self.clone(), params)
-            .await
-            .map_err(|error| self.storage_error(error))
-    }
-
-    async fn delete(&self, target: Link, key: tc_ir::Scalar) -> tc_error::TCResult<()> {
-        self.kernel
-            .delete(target, self.clone(), key)
-            .await
-            .map_err(|error| self.storage_error(error))
+        self.id()
     }
 }
 

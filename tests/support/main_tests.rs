@@ -1,19 +1,63 @@
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::{
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use base64::Engine as _;
 use pathlink::Link;
-use tinychain::Claim;
-use tinychain::auth::{Actor, KeyringActorResolver, RjwtTokenVerifier, TokenVerifier};
+use tinychain::{
+    Claim,
+    auth::{Actor, KeyringActorResolver, RjwtTokenVerifier},
+};
 use umask::{USER_READ, USER_WRITE};
 
 #[cfg(feature = "mdns")]
 use super::discovery::MdnsService;
-use super::discovery::dedupe_peers;
-use super::trusted_installers::{
-    TrustedInstaller, TrustedInstallerPolicy, TrustedInstallerTokenVerifier,
-};
+use super::trusted_installers::{TrustedInstaller, TrustedInstallerPolicy};
+
+#[tokio::test]
+async fn discovery_requires_addresses_and_excludes_local_origins() {
+    use super::discovery::{discover_k8s_peers, seed_peers};
+
+    let bound = "[::1]:8702".parse::<std::net::SocketAddr>().unwrap();
+    let local = [
+        "http://[::1]:8702".parse().unwrap(),
+        "http://127.0.0.2:80".parse().unwrap(),
+    ];
+
+    let timeout = Duration::from_secs(1);
+    let mut peers = discover_k8s_peers("::1", bound.port(), timeout)
+        .await
+        .unwrap();
+
+    let mut scheduled = std::collections::HashSet::new();
+    peers.push("http://[::1]:8702/".into());
+    peers.push("http://127.0.0.2/".into());
+    assert_eq!(
+        seed_peers(&mut peers, &local, &mut scheduled).unwrap(),
+        None
+    );
+
+    assert!(peers.is_empty());
+
+    peers.push("127.0.0.1:80".into());
+    peers.push("http://127.0.0.1/".into());
+    assert_eq!(
+        seed_peers(&mut peers, &local, &mut scheduled)
+            .unwrap()
+            .unwrap(),
+        "http://[::1]:8702"
+    );
+
+    assert_eq!(peers, ["http://127.0.0.1"]);
+
+    assert!(
+        discover_k8s_peers("bad\0host", bound.port(), timeout)
+            .await
+            .is_err()
+    );
+}
 
 #[cfg(feature = "mdns")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -71,19 +115,9 @@ fn mdns_status(daemon: &mdns_sd::ServiceDaemon) -> mdns_sd::DaemonStatus {
         .expect("receive daemon status")
 }
 
-#[test]
-fn dedupes_peers() {
-    let peers = dedupe_peers(vec!["1.2.3.4:5".to_string(), "1.2.3.4:5".to_string()]);
-    assert_eq!(peers.len(), 1);
-}
-
 #[tokio::test]
-async fn trusted_installer_verifier_rejects_opaque_unauthenticated_tokens() {
-    let policy = TrustedInstallerPolicy::from_installers(&[]).expect("policy");
-    let verifier = TrustedInstallerTokenVerifier::new(
-        RjwtTokenVerifier::new(Arc::new(KeyringActorResolver::default())),
-        policy,
-    );
+async fn verifier_rejects_opaque_unauthenticated_tokens() {
+    let verifier = RjwtTokenVerifier::new(Arc::new(KeyringActorResolver::default()));
 
     let result = verifier
         .verify("unauthenticated-session-token".to_string())
@@ -96,7 +130,7 @@ async fn trusted_installer_verifier_rejects_opaque_unauthenticated_tokens() {
 }
 
 #[tokio::test]
-async fn trusted_installer_verifier_still_enforces_claim_policy_for_signed_tokens() {
+async fn trusted_installer_policy_rejects_signed_claim_outside_its_prefix() {
     let host = Link::from_str("http://127.0.0.1:8702").expect("host");
     let actor = Actor::new("trusted-installer".to_string(), rjwt::AlgKind::Falcon512)
         .expect("generate Falcon-512 actor");
@@ -116,8 +150,7 @@ async fn trusted_installer_verifier_still_enforces_claim_policy_for_signed_token
     }])
     .expect("policy");
 
-    let verifier =
-        TrustedInstallerTokenVerifier::new(RjwtTokenVerifier::new(Arc::new(keyring)), policy);
+    let verifier = RjwtTokenVerifier::new(Arc::new(keyring));
 
     let denied_claim = Claim::new(
         Link::from_str("/lib/otherco/private/1.0.0").expect("claim"),
@@ -135,7 +168,8 @@ async fn trusted_installer_verifier_still_enforces_claim_policy_for_signed_token
 
     let signed = actor.sign_token(token).expect("signed").into_jwt();
 
-    let result = verifier.verify(signed).await;
+    let context = verifier.verify(signed).await.expect("verified token");
+    let result = policy.check(&context);
     assert_eq!(
         result.expect_err("denied claim must fail").code(),
         tc_error::ErrorKind::Unauthorized
@@ -154,8 +188,7 @@ async fn trusted_installer_policy_rejects_unconfigured_external_actor() {
         .expect("unique actor");
 
     let policy = TrustedInstallerPolicy::from_installers(&[]).expect("policy");
-    let verifier =
-        TrustedInstallerTokenVerifier::new(RjwtTokenVerifier::new(Arc::new(keyring)), policy);
+    let verifier = RjwtTokenVerifier::new(Arc::new(keyring));
 
     let claim = Claim::new(
         Link::from_str("/lib/example-devco/example/1.0.0").expect("claim"),
@@ -173,7 +206,8 @@ async fn trusted_installer_policy_rejects_unconfigured_external_actor() {
 
     let signed = actor.sign_token(token).expect("signed").into_jwt();
 
-    let result = verifier.verify(signed).await;
+    let context = verifier.verify(signed).await.expect("verified token");
+    let result = policy.check(&context);
     assert_eq!(
         result.expect_err("unconfigured actor must fail").code(),
         tc_error::ErrorKind::Unauthorized
@@ -192,8 +226,7 @@ async fn trusted_installer_policy_allows_host_replication_actor() {
         .expect("unique actor");
 
     let policy = TrustedInstallerPolicy::from_installers(&[]).expect("policy");
-    let verifier =
-        TrustedInstallerTokenVerifier::new(RjwtTokenVerifier::new(Arc::new(keyring)), policy);
+    let verifier = RjwtTokenVerifier::new(Arc::new(keyring));
 
     let claim = Claim::new(
         Link::from_str("/lib/example-devco/example/1.0.0").expect("claim"),
@@ -211,8 +244,8 @@ async fn trusted_installer_policy_allows_host_replication_actor() {
 
     let signed = actor.sign_token(token).expect("signed").into_jwt();
 
-    let result = verifier.verify(signed).await;
-    assert!(result.is_ok());
+    let context = verifier.verify(signed).await.expect("verified token");
+    policy.check(&context).expect("host replication claim");
 }
 
 #[test]

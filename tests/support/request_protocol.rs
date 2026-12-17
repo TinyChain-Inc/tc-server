@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use pathlink::{Link, PathBuf, PathLabel, label, path_label};
@@ -13,10 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 use super::{
     bind, complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
 };
-use crate::cluster::{AsyncHash, Cluster};
-use crate::kernel::types::KernelTarget;
-use crate::txn::TransactionOutcome;
-use crate::{BoundRequest, Kernel, Method, State, TxnHandle};
+use crate::{
+    BoundRequest, Kernel, Method, State, TxnHandle,
+    cluster::{Cluster, Resource},
+    kernel::request::KernelTarget,
+    txn::TransactionOutcome,
+};
 
 const A: PathLabel = path_label(&["service", "test", "a", "1.0.0"]);
 
@@ -30,7 +34,7 @@ const APPEND: PathLabel = path_label(&["append"]);
 
 const PURE: PathLabel = path_label(&["pure_post"]);
 
-type PausedWrite = (TxnHandle, oneshot::Sender<()>);
+type PausedWrite = (TxnHandle, oneshot::Sender<TCResult<()>>);
 
 #[derive(Default)]
 struct Gateway {
@@ -40,37 +44,31 @@ struct Gateway {
     fail: Mutex<Option<PathBuf>>,
 }
 
+crate::test_gateway::delegate_rpc!(crate, Gateway, crate::LocalGateway);
+
 #[async_trait]
 impl crate::replication::ClusterGateway for Gateway {
-    async fn put(
+    async fn write(
         &self,
         _peer: &str,
         _token: &str,
         txn: &TxnHandle,
         target: &Link,
         _key: Scalar,
-        _value: State,
+        value: Option<State>,
     ) -> TCResult<()> {
         self.writes.lock().unwrap().push(target.path().clone());
+        if value.is_none() {
+            return Ok(());
+        }
+
         let pause = self.pause.lock().unwrap().clone();
         if let Some(pause) = pause {
             let (release, resumed) = oneshot::channel();
             pause.send((txn.clone(), release)).await.unwrap();
-            resumed.await.unwrap();
+            resumed.await.unwrap()?;
         }
 
-        Ok(())
-    }
-
-    async fn delete(
-        &self,
-        _peer: &str,
-        _token: &str,
-        _txn: &TxnHandle,
-        target: &Link,
-        _key: Scalar,
-    ) -> TCResult<()> {
-        self.writes.lock().unwrap().push(target.path().clone());
         Ok(())
     }
 
@@ -97,11 +95,19 @@ async fn install(
     kernel: &Kernel,
     identity: Link,
     definition: Scalar,
-) -> Cluster<crate::service::Service> {
+) -> Arc<Cluster<crate::service::Service>> {
     let txn = service_txn(kernel, &identity).await;
     stage_service(kernel, &txn, identity.clone(), definition).await;
-    complete(kernel, txn, TransactionOutcome::Commit).await;
+    complete(txn, TransactionOutcome::Commit).await;
 
+    register(kernel, identity, "http://replica.invalid").await
+}
+
+async fn register(
+    kernel: &Kernel,
+    identity: Link,
+    endpoint: &str,
+) -> Arc<Cluster<crate::service::Service>> {
     let join = service_txn(kernel, &identity).await.with_claims(vec![
         crate::Claim::new(identity.clone(), umask::Mode::all()),
         crate::Claim::new(
@@ -112,18 +118,19 @@ async fn install(
 
     let cluster = kernel
         .test_services()
-        .lookup(&join, &identity.path()[1..])
+        .lookup_item(&join, &identity.path()[1..])
         .await
-        .unwrap()
-        .exact_item()
         .unwrap()
         .unwrap();
 
-    let replica = kernel
-        .inner
-        .bootstrap
-        .self_identity("http://replica.invalid".into())
-        .unwrap();
+    let peer = crate::replication::test_replica(&join.id().to_string());
+    let replica = crate::replication::Replica::new(
+        endpoint.to_owned(),
+        peer.host().clone(),
+        peer.actor_id().to_owned(),
+        peer.verifying_key().clone(),
+    )
+    .unwrap();
 
     let hash = cluster.state().hash(&join).await.unwrap();
     execute(
@@ -135,26 +142,21 @@ async fn install(
             .append(label("replicas"))
             .to_string(),
         Some(State::Tuple(vec![
-            Value::from(replica.endpoint.clone()).into(),
-            crate::cluster::replica_put_state(&replica, hex::encode(hash)),
+            Value::from(replica.endpoint().to_owned()).into(),
+            replica.put_state(hash),
         ])),
         join.clone(),
     )
     .await
     .unwrap();
 
-    complete(kernel, join, TransactionOutcome::Commit).await;
+    complete(join, TransactionOutcome::Commit).await;
 
     cluster
 }
 
 async fn request(kernel: &Kernel, txn: &TxnHandle, method: Method, target: Link) -> BoundRequest {
-    let permit = kernel
-        .txn_server
-        .resources()
-        .admit_request(txn.deadline())
-        .await
-        .unwrap();
+    let permit = kernel.admit_projection(txn.deadline()).await.unwrap();
 
     BoundRequest::new(
         kernel.clone(),
@@ -162,8 +164,74 @@ async fn request(kernel: &Kernel, txn: &TxnHandle, method: Method, target: Link)
         KernelTarget::Application(target),
         txn.clone(),
         permit,
-        kernel.drain.admit().unwrap(),
     )
+}
+
+#[test]
+fn namespace_edits_exclude_overlapping_writes_until_replication_or_cancellation() {
+    crate::test_runtime::run(|| async {
+        let gateway = Arc::new(Gateway::default());
+        let kernel = open_at_with_gateway(
+            crate::txn::test_path("namespace-edits"),
+            Duration::from_secs(60),
+            false,
+            gateway.clone(),
+        )
+        .await
+        .unwrap();
+
+        let identity = Link::from(A);
+        let txn = bind(&kernel).await.with_claims(vec![
+            crate::Claim::new(identity.clone(), umask::Mode::all()),
+            crate::Claim::new("/service/replicas".parse().unwrap(), umask::USER_WRITE),
+        ]);
+
+        let root = kernel.test_services();
+        let replica = crate::replication::test_replica("namespace");
+        let hash = root.state().hash(&txn).await.unwrap();
+        execute(
+            &kernel,
+            Method::Put,
+            "/service/replicas",
+            Some(State::Tuple(vec![
+                Value::from(replica.endpoint().to_owned()).into(),
+                replica.put_state(hash),
+            ])),
+            txn.clone(),
+        )
+        .await
+        .unwrap();
+
+        let (pause, mut paused) = mpsc::channel(1);
+        *gateway.pause.lock().unwrap() = Some(pause);
+        let delete = || {
+            execute(
+                &kernel,
+                Method::Delete,
+                "/service/test/a/1.0.0",
+                Some(State::default()),
+                txn.clone(),
+            )
+        };
+
+        {
+            let install = stage_service(&kernel, &txn, identity, Scalar::Map(Map::new()));
+            tokio::pin!(install);
+            let _pending = tokio::select! {
+                paused = paused.recv() => paused.unwrap(),
+                _ = &mut install => panic!("installation did not replicate"),
+            };
+
+            let result = tokio::time::timeout(Duration::from_secs(1), delete())
+                .await
+                .unwrap();
+
+            assert_eq!(result.err().unwrap().code(), ErrorKind::Conflict);
+        }
+
+        delete().await.unwrap();
+        complete(txn, TransactionOutcome::Rollback).await;
+    });
 }
 
 #[test]
@@ -188,7 +256,7 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
         let target = identity.clone().append(label("insert"));
         let bound = request(&kernel, &invalid, Method::Put, target.clone()).await;
         let error = bound
-            .execute_bound(Some(State::Tuple(vec![
+            .execute_state(Some(State::Tuple(vec![
                 Value::from(1_u64).into(),
                 Value::Tuple(vec![7_u64.into()]).into(),
             ])))
@@ -204,7 +272,7 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
         let (pause, mut paused) = mpsc::channel(1);
         *gateway.pause.lock().unwrap() = Some(pause);
         {
-            let write = bound.execute_bound(Some(State::Tuple(vec![
+            let write = bound.execute_state(Some(State::Tuple(vec![
                 Value::None.into(),
                 Value::Tuple(vec![7_u64.into()]).into(),
             ])));
@@ -213,7 +281,7 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
             let (forwarded, release) = tokio::time::timeout(Duration::from_secs(3), async {
                 tokio::select! {
                     paused = paused.recv() => paused.unwrap(),
-                    result = &mut write => panic!("write returned before its fanout: {:?}", result.map(|response| response.map(|(state, _)| state))),
+                    result = &mut write => panic!("write returned before its fanout: {:?}", result.map(|response| response.is_some())),
                 }
             })
             .await
@@ -231,7 +299,7 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
 
             assert_eq!(Value::opt_cast_from(count).unwrap(), Value::from(1_u64));
             assert!(!txn.is_locked());
-            release.send(()).unwrap();
+            release.send(Ok(())).unwrap();
             tokio::time::timeout(Duration::from_secs(3), write)
                 .await
                 .expect("write completion")
@@ -240,6 +308,118 @@ fn local_mutation_precedes_replica_work_and_invalid_work_is_not_forwarded() {
 
         assert!(txn.is_locked(), "commit precedes result projection");
         assert_eq!(gateway.writes.lock().unwrap().len(), 1);
+        kernel.shutdown().await;
+    });
+}
+
+#[test]
+fn parallel_chain_writes_share_votes_but_cannot_evict_during_delivery() {
+    crate::test_runtime::run(|| async {
+        let gateway = Arc::new(Gateway::default());
+        let kernel = open_at_with_gateway(
+            crate::txn::test_path("shared-votes"),
+            Duration::from_secs(60),
+            false,
+            gateway.clone(),
+        )
+        .await
+        .unwrap();
+
+        let identity = Link::from(A);
+        let Scalar::Map(mut attrs) = executable_service(false) else {
+            unreachable!()
+        };
+
+        let data = attrs.get("data").unwrap().clone();
+        attrs.insert("other".parse().unwrap(), data);
+
+        install(&kernel, identity.clone(), Scalar::Map(attrs)).await;
+        let cluster = register(&kernel, identity.clone(), "http://second.invalid").await;
+        let (pause, mut paused) = mpsc::channel(2);
+        *gateway.pause.lock().unwrap() = Some(pause);
+
+        for fail in [true, false] {
+            let txn = service_txn(&kernel, &identity).await;
+            let write = |path| {
+                execute(
+                    &kernel,
+                    Method::Put,
+                    path,
+                    Some(State::Tuple(vec![
+                        Value::None.into(),
+                        Value::Tuple(vec![7_u64.into()]).into(),
+                    ])),
+                    txn.clone(),
+                )
+            };
+
+            let mut first = std::pin::pin!(write("/service/test/a/1.0.0/data"));
+            let mut second = std::pin::pin!(write("/service/test/a/1.0.0/other"));
+            let mut releases = Vec::new();
+
+            for write in [&mut first, &mut second] {
+                for _ in 0..2 {
+                    tokio::select! {
+                        paused = paused.recv() => releases.push(paused.unwrap().1),
+                        result = &mut *write => panic!("expected overlapping delivery: {:?}", result.err()),
+                    }
+                }
+            }
+
+            let mut releases = releases.into_iter();
+            releases
+                .next()
+                .unwrap()
+                .send(if fail {
+                    Err(TCError::bad_gateway("unreachable peer"))
+                } else {
+                    Ok(())
+                })
+                .unwrap();
+
+            releases.next().unwrap().send(Ok(())).unwrap();
+            let result = first.await;
+
+            if fail {
+                assert_eq!(result.err().unwrap().code(), ErrorKind::Conflict);
+            } else {
+                result.unwrap();
+            }
+
+            assert_eq!(cluster.replication_peers(&txn).await.unwrap().len(), 2);
+
+            for release in releases {
+                release.send(Ok(())).unwrap();
+            }
+
+            second.await.unwrap();
+            let outcome = if fail {
+                TransactionOutcome::Rollback
+            } else {
+                TransactionOutcome::Commit
+            };
+
+            complete(txn.clone(), outcome).await;
+
+            let read = service_txn(&kernel, &identity).await;
+            for name in ["data", "other"] {
+                let count = execute(
+                    &kernel,
+                    Method::Get,
+                    &format!("{identity}/{name}/count"),
+                    None,
+                    read.clone(),
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(
+                    Value::opt_cast_from(count).unwrap(),
+                    Value::from(u64::from(!fail))
+                );
+            }
+        }
+
         kernel.shutdown().await;
     });
 }
@@ -291,12 +471,11 @@ fn cyclic_and_shared_dependencies_keep_complete_retry_obligations() {
                     .await
                     .unwrap();
 
-                branch.record_dependency(Link::from(*target)).unwrap();
+                branch.test_record_dependency(&Link::from(*target)).unwrap();
                 drop(call);
             }
 
-            txn.lock_coordinator(TransactionOutcome::Commit, false)
-                .unwrap();
+            txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
 
             let root = &clusters[&Link::from(A)];
             gateway.decisions.lock().unwrap().clear();
@@ -360,8 +539,22 @@ fn decisions_reject_active_resource_work_before_delivery() {
 
         let txn = bind(&kernel).await;
         let (_, call) = cluster.enter(&txn).await.unwrap();
-        txn.lock_coordinator(TransactionOutcome::Commit, false)
-            .unwrap();
+        txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
+
+        // Reject malformed decisions before reading the body or sealing the resource.
+        for (method, input) in [(Method::Get, None), (Method::Put, Some(()))] {
+            let error = request(&kernel, &txn, method, A.into())
+                .await
+                .execute::<_, ()>(
+                    async move |_| Ok(input.map(|body| (body, None))),
+                    async |_, _, _, _| panic!("unexpected input read"),
+                )
+                .await
+                .err()
+                .expect("invalid signed decision");
+
+            assert_eq!(error.code(), ErrorKind::Conflict);
+        }
 
         let error = cluster
             .decide(&txn, TransactionOutcome::Commit)
@@ -378,6 +571,30 @@ fn decisions_reject_active_resource_work_before_delivery() {
             .unwrap();
 
         assert_eq!(*gateway.decisions.lock().unwrap(), [PathBuf::from(A)]);
+
+        // A ready execution at the deadline must never commit. Wait for the
+        // worker to release admission even if the caller already timed out.
+        let txn = bind(&kernel).await;
+        cluster.claim(&txn).await.unwrap();
+        let expired = txn
+            .clone()
+            .restrict_deadline(crate::Deadline::after(Duration::ZERO));
+
+        let (admission, released) = oneshot::channel::<()>();
+        let error = kernel
+            .run_mutation(expired, admission, |_| std::future::ready(Ok(())))
+            .await
+            .expect_err("deadline exceeded");
+
+        assert_eq!(error.code(), ErrorKind::Unavailable);
+        tokio::time::timeout(Duration::from_secs(3), released)
+            .await
+            .unwrap()
+            .unwrap_err();
+
+        txn.resource_authority(cluster.path(), Some(TransactionOutcome::Rollback))
+            .unwrap();
+
         kernel.shutdown().await;
     });
 }
@@ -407,7 +624,7 @@ fn newly_claimed_leadership_does_not_authorize_a_participant_install() {
         .await;
 
         let error = bound
-            .execute_bound(Some(State::Tuple(vec![
+            .execute_state(Some(State::Tuple(vec![
                 Value::Link(A.into()).into(),
                 Scalar::Map(Map::new()).into(),
             ])))
@@ -430,7 +647,7 @@ fn newly_claimed_leadership_does_not_authorize_a_participant_install() {
         assert!(gateway.writes.lock().unwrap().is_empty());
         assert!(gateway.decisions.lock().unwrap().is_empty());
 
-        complete(&kernel, owner, TransactionOutcome::Rollback).await;
+        complete(owner, TransactionOutcome::Rollback).await;
         kernel.shutdown().await;
     });
 }
@@ -454,12 +671,11 @@ fn forged_dependency_ancestry_cannot_skip_its_owning_resource() {
 
         let txn = bind(&kernel).await;
         let (source, call) = a.enter(&txn).await.unwrap();
-        source.record_dependency(B.into()).unwrap();
+        source.test_record_dependency(&B.into()).unwrap();
         drop(call);
         let (_, call) = b.enter(&txn.branch()).await.unwrap();
         drop(call);
-        txn.lock_coordinator(TransactionOutcome::Commit, false)
-            .unwrap();
+        txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
 
         // B's leadership was established on its own branch. The root token does
         // not carry it, so an unrelated signer can claim B only as an ancestor;
@@ -470,12 +686,7 @@ fn forged_dependency_ancestry_cannot_skip_its_owning_resource() {
             crate::auth::Actor::new("unrelated-ancestor".into(), rjwt::AlgKind::Falcon512).unwrap(),
         );
 
-        let context = kernel
-            .txn_server
-            .verifier()
-            .verify(txn.raw_token().unwrap())
-            .await
-            .unwrap();
+        let context = kernel.inner.verify_bearer(txn.test_bearer()).await.unwrap();
 
         let signed = impostor
             .extend(
@@ -579,16 +790,13 @@ fn get_allows_pure_post_but_rejects_its_nested_write() {
             )
             .await;
 
-            let result = bound.execute_bound(None).await;
+            let result = bound.execute_state(None).await;
             if writes {
                 let error = result.map(|_| ()).expect_err("GET cannot mutate");
                 assert_eq!(error.code(), ErrorKind::Unauthorized);
                 assert!(error.message().contains("GET execution cannot mutate"));
             } else {
-                assert_eq!(
-                    Value::opt_cast_from(result.unwrap().unwrap().0).unwrap(),
-                    Value::from(7_u64)
-                );
+                assert_scalar(result.unwrap().unwrap(), Scalar::from(7_u64)).await;
             }
 
             assert!(
@@ -597,7 +805,7 @@ fn get_allows_pure_post_but_rejects_its_nested_write() {
             );
 
             assert!(gateway.writes.lock().unwrap().is_empty());
-            complete(&kernel, txn, TransactionOutcome::Rollback).await;
+            complete(txn, TransactionOutcome::Rollback).await;
         }
 
         // Pure POST still selects its owner's decision before its value is projected.
@@ -611,14 +819,25 @@ fn get_allows_pure_post_but_rejects_its_nested_write() {
         .await;
 
         let result = bound
-            .execute_bound(Some(State::Map(Map::new())))
+            .execute_state(Some(State::Map(Map::new())))
             .await
             .unwrap()
             .unwrap();
 
         assert!(txn.is_locked());
-        assert_eq!(Value::opt_cast_from(result.0).unwrap(), Value::from(7_u64));
-        drop(result.1);
+        assert_scalar(result, Scalar::from(7_u64)).await;
         kernel.shutdown().await;
     });
+}
+
+async fn assert_scalar(response: crate::BoundResponse, expected: Scalar) {
+    response
+        .into_native()
+        .project::<_, ()>(|node| {
+            assert_eq!(node.scalar(), Some(&expected));
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap()
 }

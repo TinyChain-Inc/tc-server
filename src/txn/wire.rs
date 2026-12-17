@@ -20,11 +20,12 @@ fn parse_txn_id_query(query: &str) -> TCResult<Option<TxnId>> {
         .map_err(|_| TCError::bad_request("invalid transaction id"))
 }
 
-pub(crate) fn split_path_and_txn_id(raw: &str) -> TCResult<(String, Option<TxnId>)> {
+/// Split the original target and validate any supplied transaction identity.
+pub fn split_path_and_txn_id(raw: &str) -> TCResult<(&str, Option<TxnId>)> {
     if let Some((path, query)) = raw.split_once('?') {
-        Ok((path.to_string(), parse_txn_id_query(query)?))
+        Ok((path, parse_txn_id_query(query)?))
     } else {
-        Ok((raw.to_string(), None))
+        Ok((raw, None))
     }
 }
 
