@@ -11,8 +11,7 @@ use safecast::TryCastFrom;
 use tc_collection::{Collection, collection::CollectionSchema};
 use tc_error::{TCError, TCResult};
 use tc_ir::{
-    DeleteHandler, GetHandler, Handler, Map, OpDef, OpRef, PutHandler, Route, Scalar, Subject,
-    Transact, TxnId, Typed,
+    GetHandler, Handler, Map, OpDef, OpRef, Route, Scalar, Subject, Transact, TxnId, Typed,
 };
 use tc_value::Value;
 
@@ -21,143 +20,22 @@ use crate::storage::ApplicationBlock;
 const MANIFEST: &str = "manifest.json";
 const MEMBERS: &str = ".native";
 
-pub(crate) struct Root<'a>(pub(crate) &'a crate::cluster::Cluster<crate::cluster::Dir<Service>>);
-
-impl<'a> Handler<'a, crate::State> for &'a Root<'_> {
-    fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key, value| {
-            Box::pin(async move {
-                let (identity, definition) = crate::literal::into_put(key, value)?;
-                self.0
-                    .clone()
-                    .create_item_if_absent(
-                        txn,
-                        &identity,
-                        || Ok(definition),
-                        |existing, expected| {
-                            Hash::<Sha256>::hash(Typed(&existing.definition))
-                                == Hash::<Sha256>::hash(Typed(expected))
-                        },
-                        |definition| async {
-                            let replication = (
-                                Scalar::from(Value::from(identity.clone())),
-                                crate::State::from(definition.clone()),
-                            );
-
-                            let identity = identity.clone();
-                            Ok((replication, move |storage| {
-                                Service::create(
-                                    txn.id(),
-                                    storage,
-                                    identity,
-                                    definition,
-                                    txn.execution_limits().max_op_invocations,
-                                )
-                            }))
-                        },
-                    )
-                    .await
-            })
-        }))
-    }
-}
+type Chain = tc_chain::SyncChain<crate::TxnHandle, ApplicationBlock>;
 
 /// An attribute of one Service version, as in v1.
-#[derive(Clone)]
-enum Attr<C = tc_chain::SyncChain<crate::TxnHandle, ApplicationBlock>> {
+enum Attr<C = Chain> {
     Chain(C),
     Scalar(Scalar),
 }
 
-impl From<Attr> for crate::State {
-    fn from(attr: Attr) -> Self {
-        match attr {
-            Attr::Chain(chain) => crate::State::Chain(chain),
-            Attr::Scalar(scalar) => Self::from(scalar),
-        }
-    }
-}
-
-#[derive(Clone)]
 pub(crate) struct Service {
     storage: txfs::Dir<TxnId, ApplicationBlock>,
-    identity: Link,
     definition: Scalar,
     attrs: Map<Attr>,
     scope: Arc<crate::txn::DependencyScope>,
 }
 
 impl Service {
-    pub(crate) async fn create(
-        txn_id: TxnId,
-        storage: txfs::Dir<TxnId, ApplicationBlock>,
-        identity: Link,
-        definition: Scalar,
-        capacity: usize,
-    ) -> TCResult<Self> {
-        let proto = validate(&identity, &definition)?;
-        let mut attrs = Map::new();
-        let mut native = None;
-        for (name, attr) in proto {
-            let attr = match attr {
-                Attr::Chain(schema) => {
-                    let native = match &native {
-                        Some(native) => freqfs::DirLock::clone(native),
-                        None => native
-                            .insert(
-                                storage
-                                    .create_dir(
-                                        txn_id,
-                                        MEMBERS.parse().expect("member directory name"),
-                                    )
-                                    .await?,
-                            )
-                            .clone(),
-                    };
-
-                    let member = native.write().await.create_dir(name.to_string())?;
-                    let (subject, wal, values) = {
-                        let mut member = member.write().await;
-                        (
-                            member.create_dir("subject".into())?,
-                            member.create_dir("wal".into())?,
-                            member.create_dir("values".into())?,
-                        )
-                    };
-
-                    // Establish delegated roots and the member's namespace before
-                    // their independent owners publish contents. The enclosing
-                    // txfs lifecycle publishes .native in the Service directory.
-                    member.sync_all().await?;
-
-                    let subject = Collection::create(subject, schema).await?;
-                    let chain = tc_chain::SyncChain::create(subject, wal, values, capacity).await?;
-
-                    Attr::Chain(chain)
-                }
-                Attr::Scalar(scalar) => Attr::Scalar(scalar),
-            };
-
-            attrs.insert(name, attr);
-        }
-
-        storage
-            .create_file(
-                txn_id,
-                MANIFEST.parse().expect("manifest name"),
-                ApplicationBlock::Manifest(Box::new(crate::Definition(
-                    identity.clone(),
-                    definition.clone(),
-                ))),
-            )
-            .await?;
-
-        Ok(Self::new(storage, identity, definition, attrs))
-    }
-
     /// Open native members without replay; the complete unpublished kernel supplies
     /// original-ID capabilities afterward, before readiness or expiry processing.
     pub(crate) async fn load(
@@ -248,145 +126,234 @@ impl Service {
         definition: Scalar,
         attrs: Map<Attr>,
     ) -> Self {
-        let requirements =
-            crate::ir::application_requirements(attrs.values().filter_map(|attr| match attr {
-                Attr::Scalar(scalar) => Some(scalar),
-                Attr::Chain(_) => None,
-            }));
+        let members = attrs.values().filter_map(|attr| match attr {
+            Attr::Scalar(scalar) => Some(scalar),
+            Attr::Chain(_) => None,
+        });
 
-        let scope = Arc::new(crate::txn::DependencyScope::new(
-            identity.clone(),
-            requirements,
-        ));
+        let scope = Arc::new(crate::txn::DependencyScope::new(identity, members));
 
         Self {
             storage,
-            identity,
             definition,
             attrs,
             scope,
         }
     }
 
-    pub(crate) async fn recover(
-        &self,
-        server: &crate::txn::TxnServer,
-        kernel: &Arc<crate::kernel::KernelInner>,
-    ) -> TCResult<()> {
-        for attr in self.attrs.values() {
-            if let Attr::Chain(chain) = attr {
-                Box::pin(chain.recover::<crate::State, _, _>(|id| {
-                    let txn = server.bind_recovery(id, Arc::clone(kernel));
-                    async move { txn }
-                }))
-                .await?;
-            }
-        }
-        Ok(())
+    fn chains(&self) -> impl Iterator<Item = (&tc_ir::Id, &Chain)> {
+        self.attrs.iter().filter_map(|(name, attr)| match attr {
+            Attr::Chain(chain) => Some((name, chain)),
+            Attr::Scalar(_) => None,
+        })
     }
 
-    fn as_state(&self) -> crate::State {
-        crate::State::Map(
-            self.attrs
-                .iter()
-                .map(|(id, attr)| (id.clone(), attr.clone().into()))
-                .collect(),
-        )
+    pub(crate) async fn recover(
+        &self,
+        mut transaction: impl FnMut(TxnId) -> TCResult<crate::TxnHandle> + Send,
+    ) -> TCResult<()> {
+        let mut bind = |id| std::future::ready(transaction(id));
+        for (_, chain) in self.chains() {
+            Box::pin(chain.recover::<crate::State, _, _>(&mut bind)).await?;
+        }
+
+        Ok(())
     }
 }
 
 impl Transact for Service {
     async fn commit(&self, txn_id: TxnId) -> TCResult<()> {
-        for attr in self.attrs.values() {
-            if let Attr::Chain(chain) = attr {
-                chain.commit(txn_id).await?;
-            }
+        for (_, chain) in self.chains() {
+            chain.commit(txn_id).await?;
         }
+
         self.storage.commit(txn_id).await.map_err(Into::into)
     }
 
     async fn rollback(&self, txn_id: &TxnId) -> TCResult<()> {
-        for attr in self.attrs.values() {
-            if let Attr::Chain(chain) = attr {
-                chain.rollback(txn_id).await?;
-            }
+        for (_, chain) in self.chains() {
+            chain.rollback(txn_id).await?;
         }
+
+        // A cancelled installation may have populated an unpublished native subtree.
         self.storage.rollback(*txn_id).await.map_err(Into::into)
     }
 
     async fn finalize(&self, txn_id: &TxnId) -> TCResult<()> {
-        for attr in self.attrs.values() {
-            if let Attr::Chain(chain) = attr {
-                chain.finalize(txn_id).await?;
-            }
+        for (_, chain) in self.chains() {
+            chain.finalize(txn_id).await?;
         }
+
         self.storage.finalize(*txn_id).await.map_err(Into::into)
     }
 }
 
 impl crate::cluster::DirItem for Service {
-    fn route_in_cluster<'a>(
-        cluster: &'a crate::cluster::Cluster<Self>,
-        path: &[PathSegment],
-    ) -> Option<Box<dyn Handler<'a, crate::State> + 'a>> {
-        let leaf = cluster.state().route(path)?;
-        if path.is_empty() {
-            return Some(leaf);
+    type Definition = Scalar;
+
+    #[cfg(feature = "http-client")]
+    fn immutable_digest(&self) -> Option<[u8; 32]> {
+        // The authenticated hash includes Chain contents.
+        None
+    }
+
+    fn parse_definition(_identity: &Link, definition: Scalar) -> TCResult<Scalar> {
+        Ok(definition)
+    }
+
+    fn matches(&self, definition: &Scalar) -> bool {
+        Hash::<Sha256>::hash(Typed(&self.definition)) == Hash::<Sha256>::hash(Typed(definition))
+    }
+
+    fn replication(identity: &Link, definition: &Scalar) -> (Scalar, crate::State) {
+        (
+            Value::from(identity.clone()).into(),
+            definition.clone().into(),
+        )
+    }
+
+    async fn create(
+        txn: &crate::TxnHandle,
+        storage: txfs::Dir<TxnId, ApplicationBlock>,
+        identity: Link,
+        definition: Scalar,
+    ) -> TCResult<Self> {
+        let txn_id = txn.id();
+        let capacity = txn.execution_limits().max_op_invocations;
+        let proto = validate(&identity, &definition)?;
+        let mut attrs = Map::new();
+        let mut native = None;
+        for (name, attr) in proto {
+            let attr = match attr {
+                Attr::Chain(schema) => {
+                    let native = match &native {
+                        Some(native) => freqfs::DirLock::clone(native),
+                        None => native
+                            .insert(
+                                storage
+                                    .create_dir(
+                                        txn_id,
+                                        MEMBERS.parse().expect("member directory name"),
+                                    )
+                                    .await?,
+                            )
+                            .clone(),
+                    };
+
+                    let member = native.write().await.create_dir(name.to_string())?;
+                    let (subject, wal, values) = {
+                        let mut member = member.write().await;
+                        (
+                            member.create_dir("subject".into())?,
+                            member.create_dir("wal".into())?,
+                            member.create_dir("values".into())?,
+                        )
+                    };
+
+                    // Establish delegated roots and the member's namespace before
+                    // their independent owners publish contents. The enclosing
+                    // txfs lifecycle publishes .native in the Service directory.
+                    member.sync_all().await?;
+
+                    let subject = Collection::create(subject, schema).await?;
+                    let chain = tc_chain::SyncChain::create(subject, wal, values, capacity).await?;
+
+                    Attr::Chain(chain)
+                }
+                Attr::Scalar(scalar) => Attr::Scalar(scalar),
+            };
+
+            attrs.insert(name, attr);
         }
 
-        let mut target = Link::from(cluster.path().clone());
-        target.extend(path.iter().cloned());
-        Some(Box::new(ServiceMutation {
-            cluster,
-            target,
-            leaf,
-        }))
+        storage
+            .create_file(
+                txn_id,
+                MANIFEST.parse().expect("manifest name"),
+                ApplicationBlock::Manifest(Box::new(crate::Definition(
+                    identity.clone(),
+                    definition.clone(),
+                ))),
+            )
+            .await?;
+
+        Ok(Self::new(storage, identity, definition, attrs))
     }
 
-    fn identity(&self) -> &Link {
-        &self.identity
+    async fn with_mutation<'a, F: Future<Output = TCResult<crate::State>> + Send>(
+        cluster: &'a crate::cluster::Cluster<Self>,
+        txn: &'a crate::TxnHandle,
+        target: &'a Link,
+        path: &[PathSegment],
+        invoke: impl FnOnce(Option<Box<dyn Handler<'a, crate::State> + 'a>>) -> F + Send,
+    ) -> TCResult<crate::State> {
+        let service = cluster.state();
+        let Some((name, suffix)) = path.split_first() else {
+            return invoke(service.route(path)).await;
+        };
+
+        txn.check_write()?;
+        if !txn.may_mutate(service.identity(), cluster.path()) {
+            return Err(TCError::unauthorized("unauthorized Service mutation"));
+        }
+
+        let Some(Attr::Chain(chain)) = service.attrs.get(name.as_str()) else {
+            return invoke(service.route(path)).await;
+        };
+
+        // Even an empty voting set must stay stable until the write completes.
+        let mut membership = txn.hold_membership()?;
+        let peers = cluster.replication_peers(txn).await?;
+        let handler = if peers.is_empty() {
+            chain.route(suffix)
+        } else {
+            chain.route_with(suffix, move |txn, key, value| async move {
+                cluster
+                    .replicate(txn, &mut membership, &peers, target, key, value)
+                    .await
+            })
+        };
+
+        invoke(handler).await
     }
 
-    fn bind(&self, txn: &crate::TxnHandle) -> crate::TxnHandle {
-        txn.for_application(Arc::clone(&self.scope))
+    fn scope(&self) -> &Arc<crate::txn::DependencyScope> {
+        &self.scope
     }
 
     #[cfg(feature = "http-client")]
     async fn synchronize(
-        cluster: &crate::cluster::Cluster<Self>,
+        &self,
         txn: &crate::TxnHandle,
         seed: &str,
         session: &crate::cluster::BootstrapSession,
     ) -> TCResult<()> {
-        use crate::cluster::AsyncHash;
+        use crate::cluster::Resource;
 
-        let (txn, _call) = cluster.enter(txn).await?;
-        let service = cluster.state();
-        if service.hash(&txn).await? == session.state_hash() {
+        if self.hash(txn).await? == session.state_hash() {
             return Ok(());
         }
 
-        for (name, attr) in &service.attrs {
-            if let Attr::Chain(chain) = attr {
-                let target = service.identity.clone().append(name.clone());
-                let snapshot = crate::replication::read_seed_snapshot(
-                    seed,
-                    session.token(),
-                    &txn,
-                    &target,
-                    txn.application_body_limit(),
-                )
-                .await?;
+        for (name, chain) in self.chains() {
+            let target = self.identity().clone().append(name.clone());
+            let snapshot = crate::replication::read_seed::<crate::State>(
+                seed,
+                session.token(),
+                txn,
+                &target,
+                txn.clone(),
+                txn.application_body_limit(),
+            )
+            .await?;
 
-                let snapshot = Collection::try_cast_from(snapshot, |_| {
-                    TCError::bad_gateway("Service member snapshot is not a collection")
-                })?;
+            let snapshot = Collection::try_cast_from(snapshot, |_| {
+                TCError::bad_gateway("Service member snapshot is not a collection")
+            })?;
 
-                chain.replace_from(&txn, &snapshot).await?;
-            }
+            chain.replace_from(txn, &snapshot).await?;
         }
 
-        if service.hash(&txn).await? != session.state_hash() {
+        if self.hash(txn).await? != session.state_hash() {
             return Err(TCError::conflict(
                 "Service snapshot hash does not match its authenticated source",
             ));
@@ -396,105 +363,7 @@ impl crate::cluster::DirItem for Service {
     }
 }
 
-/// V1's replication boundary, retaining the selected native verb instead of
-/// routing it again. A participant's `replicate` call deliberately does not forward.
-struct ServiceMutation<'a> {
-    cluster: &'a crate::cluster::Cluster<Service>,
-    target: pathlink::Link,
-    leaf: Box<dyn Handler<'a, crate::State> + 'a>,
-}
-
-async fn write_member<T: Clone, F: std::future::Future<Output = TCResult<()>>>(
-    cluster: &crate::cluster::Cluster<Service>,
-    txn: &crate::TxnHandle,
-    target: &Link,
-    input: T,
-    write: impl FnOnce(T) -> F,
-    forward: impl FnOnce(T) -> (Scalar, Option<crate::State>),
-) -> TCResult<()> {
-    if !txn.may_mutate(&cluster.state().identity, cluster.path()) {
-        return Err(TCError::unauthorized("unauthorized Service mutation"));
-    }
-
-    let peers = cluster.replication_peers(txn).await?;
-    if peers.is_empty() {
-        return write(input).await;
-    }
-
-    write(input.clone()).await?;
-    let (key, value) = forward(input);
-    cluster.replicate(txn, &peers, target, key, value).await
-}
-
-impl<'a> Handler<'a, crate::State> for ServiceMutation<'a> {
-    fn get<'txn>(self: Box<Self>) -> Option<GetHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        self.leaf.get()
-    }
-
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        self.leaf.post()
-    }
-
-    fn put<'txn>(self: Box<Self>) -> Option<PutHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let Self {
-            cluster,
-            target,
-            leaf,
-        } = *self;
-
-        let put = leaf.put()?;
-        Some(Box::new(move |txn, key, value| {
-            Box::pin(async move {
-                write_member(
-                    cluster,
-                    txn,
-                    &target,
-                    (key, value),
-                    |(key, value)| put(txn, key, value),
-                    |(key, value)| (key, Some(value)),
-                )
-                .await
-            })
-        }))
-    }
-
-    fn delete<'txn>(self: Box<Self>) -> Option<DeleteHandler<'a, 'txn, crate::State>>
-    where
-        'txn: 'a,
-    {
-        let Self {
-            cluster,
-            target,
-            leaf,
-        } = *self;
-
-        let delete = leaf.delete()?;
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                write_member(
-                    cluster,
-                    txn,
-                    &target,
-                    key,
-                    |key| delete(txn, key),
-                    |key| (key, None),
-                )
-                .await
-            })
-        }))
-    }
-}
-
-impl crate::cluster::AsyncHash for Service {
+impl crate::cluster::Resource for Service {
     async fn hash(&self, txn: &crate::TxnHandle) -> TCResult<[u8; 32]> {
         let mut hash = SequenceHash::<Sha256>::default();
         for (name, attr) in &self.attrs {
@@ -535,19 +404,7 @@ impl Route<crate::State> for Service {
 
         match self.attrs.get(name.as_str())? {
             Attr::Chain(chain) => chain.route(suffix),
-            Attr::Scalar(scalar) => {
-                let scalar = if suffix.is_empty() {
-                    scalar
-                } else {
-                    let tc_ir::Scalar::Map(map) = &scalar else {
-                        return None;
-                    };
-
-                    crate::ir::member(map, suffix)?
-                };
-
-                Some(tc_state::route_scalar(scalar, || self.as_state()))
-            }
+            Attr::Scalar(scalar) => crate::ir::route_member(self.scope.identity(), scalar, suffix),
         }
     }
 }
@@ -624,24 +481,23 @@ fn validate(identity: &Link, definition: &Scalar) -> TCResult<Map<Attr<Collectio
         let attr = match scalar.clone() {
             tc_ir::Scalar::Op(op) => {
                 op.validate()?;
-                let op = if matches!(op, OpDef::Put(_) | OpDef::Delete(_)) {
-                    let op = op.reference_self(identity);
+                let op = op.dereference_self(identity);
+                if matches!(op, OpDef::Put(_) | OpDef::Delete(_)) {
                     let mut external_write = false;
                     for (_, value) in op.form() {
-                        value.visit_referenced_methods(&mut |_, method| {
-                            external_write |=
-                                matches!(method, tc_ir::Method::Put | tc_ir::Method::Delete);
+                        value.visit_referenced_methods(&mut |target, method| {
+                            external_write |= method != tc_ir::Method::Get
+                                && crate::uri::application_root(target).is_some()
+                                && !crate::uri::within_application(identity, target);
                         });
                     }
+
                     if external_write {
                         return Err(TCError::bad_request(
-                            "replicated Service methods cannot write other resources",
+                            "Service PUT and DELETE methods cannot write other resources",
                         ));
                     }
-                    op
-                } else {
-                    op.dereference_self(identity)
-                };
+                }
 
                 Attr::Scalar(Scalar::from(op))
             }

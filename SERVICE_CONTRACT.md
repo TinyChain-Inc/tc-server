@@ -14,11 +14,10 @@ envelope. Attribute hashing combines ordered names with native scalar or
 transaction-consistent Chain hashes. Cache settings and physical filenames are
 not application identity.
 
-A Chain member retains its owner as `State::Chain`. Routing selects its native
-handler once and invokes the selected closure. Scalar attributes delegate handler
-selection to `tc-state`; only method binding constructs the native `$self` map.
-Methods use the shared `BoundMethod` and executor with the Service's dependency
-scope, absolute deadline, and operation budget.
+A Service binds `$self` to its identity Link. Scalar attributes delegate handler
+selection to `tc-state`. Methods use the shared `BoundMethod` and executor with
+the Service's dependency scope, absolute deadline, and operation budget.
+A member call returns to the exact Cluster and selects its Chain handler once.
 
 Every application mutation of a persistent mutable collection must pass through
 its owning Chain. Returned views grant read access, not mutation authority,
@@ -27,18 +26,30 @@ the original owner with explicit bounds, so accepted mutations are recorded and
 replayed across transactions. Native, HTTP, and PyO3 callers share this boundary;
 no adapter grants write authority to a returned collection view.
 
-The selected Service Cluster executes PUT/DELETE locally before replicating
-successful work. Replicated methods bind member writes to native `$self` and
-must not directly write other resources; replicas execute without forwarding.
-Composed POST executes once, binds `$self` to the application link, and retains
-its dependent calls at the Service owner. GET inherits a read-only scope through
+A Service method executes once on its leader. Each successful Chain PUT or
+DELETE forwards the member path, selector, and accepted value, if any. A
+computed Tensor is captured once for local application, replay, and delivery.
+The Chain keeps the task active through delivery. Overlapping writes to the
+same Chain in one transaction conflict. Replicas apply the member operation
+without forwarding it or executing the originating method.
+
+Different Chains may write concurrently. Each write holds the Service's replica
+set stable from selection through delivery, even when the set is empty. A
+membership change, including eviction, needs exclusive access. Overlap in
+the same transaction returns `Conflict` immediately so the owner can roll back.
+
+PUT and DELETE methods may read other applications. They can only mutate
+their own Service. Definition validation checks direct dependencies and
+invocation enforces the restriction through indirect calls. Cross-application
+writes use POST, which retains dependent calls at the Service owner. GET inherits a read-only scope through
 nested and remote calls: pure POST calculations and fresh literal construction
 remain valid, but mutation fails before its effect. Recursive expression binding
 belongs to `tc-ir`.
 
 Resource call tokens cover execution. Decisions seal enrollment and conflict
-while calls are active; attempted dependencies remain available for repeated
-delivery until cutoff. Signed ancestry carries exact identity and outcome,
+while calls are active. Local dependencies enter the decision set on admission
+and remote dependencies on attempted delivery. They remain available for
+repeated delivery until cutoff. Signed ancestry carries exact identity and outcome,
 prevents cycles, and permits idempotent duplicate delivery along diamond paths.
 An untouched replica accepts sealed decision-only participation only with exact
 leadership authenticated against its replica membership; late application work
@@ -51,9 +62,16 @@ resources but cannot undo commit. The transaction contract owns these policies.
 Installation and exact Service deletion use the namespace root as coordinator.
 Reinstalling an existing identity compares structural digests of the immutable
 definitions. The live collection state has its own replication digest.
+A structural edit holds exclusive admission through replication. Overlapping
+edits on the same resource in the same transaction return `Conflict`.
+A namespace decision reaches only the descendants it reserved. Independently
+enlisted Services receive their own decisions. Cutoff visits every child.
 Structural work reserves descendant admission and rejects already-enlisted
 owners or affected replica identities that differ from the namespace's. The
-removed Service cannot become its deletion coordinator.
+removed Service cannot become its deletion coordinator. Deletion detaches the
+highest branch containing only that Service. Rollback visits both restored and
+newly discarded owners before reclaiming their storage, including earlier edits
+inside a removed branch.
 
 ## Persistence and recovery
 
@@ -81,7 +99,11 @@ Service establishes empty delegated member roots durably before construction;
 its enclosing directory lifecycle publishes their namespace membership.
 
 Service lifecycle recursively delegates to Chains before completing its enclosing
-directory lifecycle. Commit waits for durable WAL and native collection publication.
+directory lifecycle. A cancelled installation may leave native contents before
+the new Service is published. Application directories own their child subtrees.
+After child owners quiesce, rollback or expiry through cutoff reclaims unpublished
+subtrees while protecting surviving membership and newer changes.
+Commit waits for durable WAL and native collection publication.
 Finalization completes every member's native compaction durability
 before the host can delete transaction workspaces. There is no background commit.
 Immutable results may retain collection snapshots across commit after mutations
@@ -119,6 +141,13 @@ before membership and readiness are published. Deadline, cancellation, schema,
 and integrity failures prevent successful joining; a reachable endpoint alone is
 not authority.
 
+Host upgrades reuse this join. A compatible replacement starts with a new
+identity and fresh storage. Each Service builds its own local recovery state
+from the logical contents supplied by its seed. Membership commits separately
+for each resource, so a failed bootstrap does not undo earlier registrations.
+Keep the source available until the replacement has joined every required
+resource and the old memberships have been removed.
+
 This operation handles a healthy local owner. Corrupt referenced storage remains
 unavailable. Ordinary restoration never discards damaged evidence or selects an
 authoritative divergent history. Interrupted native compaction instead recovers
@@ -138,10 +167,8 @@ This is not protocol equivalence with v1: read-only GET descendants, explicit
 returned-error rollback, strict decision delivery, and fatal uncertain
 materialization are deliberate differences.
 
-Development fixtures for the native host layout must be recreated. There is no
-migration reader. Restart tests demonstrate recovery boundaries, not physical
-power-loss safety.
-
+Restart tests exercise the recovery boundary. Physical power-loss safety
+requires separate validation.
 
 ### Application panic policy
 

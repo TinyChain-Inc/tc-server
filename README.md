@@ -8,7 +8,8 @@ dependencies; the server plans and schedules their execution. PyO3 belongs to
 
 ## Request path
 
-Every top-level application request enters through `Kernel::begin_request`:
+Native callers use `Kernel::request`. HTTP and native calls share the following
+internal execution path.
 
 ```text
 BoundRequest
@@ -22,20 +23,25 @@ Directories own recursive membership and delegated `txfs` storage. Concrete
 applications own validation, file handles, routing, replication, and lifecycle.
 HTTP and other adapters project this native path.
 
-WASM Libraries select an exported binding during native routing. The terminal
+The host validates each WASM Library's route paths and export signatures when
+loading it. Each path names one embedded member and binds to one export.
+Native routing selects the binding once. The terminal
 handler borrows the Library and invokes that binding without searching the route
 again. Missing routes return `NotFound` for every verb before argument projection
 or guest access; unsupported verbs on existing routes return `MethodNotAllowed`.
 
-A `BoundRequest` transfers admission capacity, the deadline, and shutdown tracking
-to its terminal `BoundResponse` when execution completes. Entry checks precede body decoding; routing still
-enforces resource-specific authorization. Dropping an unexecuted request or a
-projected response selects no transaction outcome.
+The kernel owns admission, transaction binding, and terminal handoff.
+Entry checks precede body decoding, and routing enforces resource-specific
+authorization. HTTP retains admission through streaming. `Kernel::request`
+hands off a native result that acquires admission when projected. Dropping
+a result selects no transaction outcome.
 
-Nested `Gateway` calls inherit the transaction and execution scope. The dependency
-resolver checks that scope and delegates to native dispatch or an outbound request;
-a same-host dependency does not construct another `BoundRequest` or acquire
-transaction-completion authority. Remote requests enter the receiving host as
+Nested `Gateway` calls inherit the transaction and execution scope. Each Library,
+Class, and Service derives that scope from its identity and the methods referenced
+by its members. The resolver checks the original link before local dispatch or
+remote delivery. Hosts supply their trusted HTTP origins through `local_origins`.
+An embedded kernel without a listener supplies an empty list. A same-origin
+dependency uses the active request. Remote requests enter the receiving host as
 participants, which do not select the owner's decision.
 
 HTTP application requests share one lifecycle: bind, decode, execute and decide,

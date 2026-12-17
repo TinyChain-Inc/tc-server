@@ -1,17 +1,11 @@
-use futures::{FutureExt, Stream};
-use get_size::GetSize;
-use tc_collection::{Collection, CollectionType, TensorLiteral};
+use std::sync::Arc;
+
+use futures::FutureExt;
 use tc_error::{TCError, TCResult};
 use tc_ir::Method;
 
-use crate::{State, Value};
-use super::BoundResponse;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BodyContract {
-    Installation(usize),
-    Native(usize),
-}
+use super::{BoundResponse, Kernel, ResponsePermit};
+use crate::{State, TransactionOutcome, TxnHandle};
 
 pub(super) enum KernelTarget {
     AuthContext,
@@ -27,35 +21,18 @@ pub(super) enum KernelTarget {
 /// Execution transfers admission to the terminal result. Owning mutations commit before
 /// projection. Dropping an unexecuted request or a projected result selects no
 /// decision; cancelling active execution leaves rollback to the host-owned task.
-pub struct BoundRequest {
+pub(crate) struct BoundRequest {
     kernel: super::Kernel,
     method: Method,
     target: KernelTarget,
-    body_contract: BodyContract,
     txn: crate::TxnHandle,
     admission: ResponsePermit,
 }
 
-/// Keeps request capacity and shutdown tracking alive during projection.
-pub(crate) struct ResponsePermit {
-    pub(super) deadline: crate::Deadline,
-    _permit: crate::resources::CapacityPermit,
-    _request: tokio_util::task::task_tracker::TaskTrackerToken,
-}
-
-impl ResponsePermit {
-    pub(super) fn new(
-        deadline: crate::Deadline,
-        permit: crate::resources::CapacityPermit,
-        request: tokio_util::task::task_tracker::TaskTrackerToken,
-    ) -> Self {
-        Self {
-            deadline,
-            _permit: permit,
-            _request: request,
-        }
-    }
-}
+pub(super) type Admission = Arc<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio_util::task::task_tracker::TaskTrackerToken,
+)>;
 
 impl BoundRequest {
     pub(super) fn new(
@@ -63,147 +40,198 @@ impl BoundRequest {
         method: Method,
         target: KernelTarget,
         txn: crate::TxnHandle,
-        permit: crate::resources::CapacityPermit,
-        request: tokio_util::task::task_tracker::TaskTrackerToken,
+        admission: ResponsePermit,
     ) -> Self {
-        let admission = ResponsePermit::new(txn.deadline(), permit, request);
-        let body_contract = match &target {
-            KernelTarget::Application(target)
-                if method == Method::Put && target.path().len() == 1 && !txn.is_locked() =>
-            {
-                match crate::uri::application_root(target) {
-                    Some("lib") => BodyContract::Installation(txn.application_body_limit()),
-                    Some(_) => BodyContract::Installation(crate::class::MAX_CLASS_BYTES),
-                    None => BodyContract::Native(txn.request_body_limit()),
-                }
-            }
-            _ => BodyContract::Native(txn.request_body_limit()),
-        };
-
         Self {
             kernel,
             method,
             target,
-            body_contract,
             txn,
             admission,
         }
     }
 
-    #[cfg(any(test, feature = "http-client", feature = "http-server"))]
+    #[cfg(test)]
     pub(crate) fn txn(&self) -> &crate::TxnHandle {
         &self.txn
     }
 
-    pub fn deadline(&self) -> crate::Deadline {
-        self.txn.deadline()
-    }
-
-    /// Construct a Tensor in this request's delegated collection workspace.
-    pub async fn tensor_literal(&self, literal: TensorLiteral) -> TCResult<State> {
-        let tensor = self.build_literal(literal.into_tensor(&self.txn)).await?;
-        Ok(State::Collection(tensor.into()))
-    }
-
-    /// Construct a BTree or Table from its schema and a pull-driven row stream.
-    pub async fn rows_literal(
-        &self,
-        class: CollectionType,
-        schema: Value,
-        rows: impl Stream<Item = TCResult<Value>> + Send,
-    ) -> TCResult<State> {
-        self.build_literal(Collection::from_rows(&self.txn, class, schema, rows))
-            .await
-            .map(State::Collection)
-    }
-
-    async fn build_literal<T>(&self, build: impl Future<Output = TCResult<T>>) -> TCResult<T> {
-        let deadline = self.deadline();
-        self.txn.check_active()?;
-        deadline.check()?;
-        let result = deadline.run(build).await;
-        self.txn.check_active()?;
-        deadline.check()?;
-        result
-    }
-
-    /// Return the body contract selected at request binding.
-    pub fn body_contract(&self) -> BodyContract {
-        self.body_contract
-    }
-
-    pub(crate) fn application_admission(&self) -> crate::resources::ApplicationAdmission {
-        self.txn.application_admission()
-    }
-
-    /// Execute an application installation supplied as a native definition.
-    pub async fn execute_definition(self, definition: crate::Definition) -> TCResult<()> {
-        let crate::Definition(identity, form) = &definition;
-        let bytes = identity.get_size().saturating_add(form.get_size());
-        let _admitted = self.admit_native_application(bytes).await?;
-        self.deadline().check()?;
-        self.execute_bound(Some(definition.into()))
-            .await
-            .map(|_| ())
-    }
-
-    /// Admit the declared WASM size before polling the source.
-    pub async fn execute_wasm(
+    /// Prepare body presence and its exact length, then construct under byte
+    /// admission. Both callbacks receive the installation namespace, if any.
+    /// Preparation may inspect native framing and source metadata. It must
+    /// leave installation payloads unread until construction.
+    /// Adapter errors select no decision.
+    pub(crate) async fn execute<I, E>(
         self,
-        len: usize,
-        source: impl Future<Output = TCResult<std::sync::Arc<[u8]>>> + Send,
-    ) -> TCResult<()> {
-        let _admitted = self.admit_native_application(len).await?;
-        let bytes = self.deadline().run(source).await?;
-        if bytes.len() != len {
-            return Err(TCError::bad_request("WASM size changed after admission"));
-        }
-
-        let body = crate::wasm_installation(bytes)?;
-        self.execute_bound(Some(body)).await.map(|_| ())
-    }
-
-    async fn admit_native_application(
-        &self,
-        bytes: usize,
-    ) -> TCResult<tokio::sync::OwnedSemaphorePermit> {
-        let BodyContract::Installation(limit) = self.body_contract else {
-            return Err(TCError::bad_request("expected an application installation"));
+        prepare: impl AsyncFnOnce(Option<pathlink::Label>) -> Result<Option<(I, Option<usize>)>, E>,
+        build: impl AsyncFnOnce(
+            I,
+            &crate::TxnHandle,
+            usize,
+            Option<pathlink::Label>,
+        ) -> Result<State, E>,
+    ) -> TCResult<Result<Option<BoundResponse>, E>> {
+        let deadline = self.txn.deadline();
+        self.txn.check_request()?;
+        deadline.check()?;
+        let locked = self.txn.is_locked();
+        let installation = match &self.target {
+            KernelTarget::Application(target) if !locked => {
+                crate::uri::installation_root(self.method, target)
+            }
+            _ => None,
         };
 
-        if bytes > limit {
-            return Err(TCError::payload_too_large(
-                "native request body exceeds its bound",
-                tc_error::Pressure::new(
-                    "/host/resource/request/body",
-                    tc_error::PressureReason::QuotaExceeded,
-                ),
+        let input = deadline.wait(prepare(installation)).await?;
+        deadline.check()?;
+        self.txn.check_request()?;
+        let input = match input {
+            Ok(input) => input,
+            Err(error) => return Ok(Err(error)),
+        };
+
+        if locked {
+            let outcome = TransactionOutcome::validate(self.method, input.is_some())?;
+            let KernelTarget::Application(target) = self.target else {
+                return Err(TCError::conflict(
+                    "a transaction decision must target an exact transactional resource",
+                ));
+            };
+
+            self.kernel
+                .run_mutation(self.txn, self.admission, move |txn| async move {
+                    txn.decide_local(&target, outcome).await
+                })
+                .await?;
+
+            return Ok(Ok(None));
+        }
+
+        if input.is_none() && matches!(self.method, Method::Put | Method::Delete) {
+            return Err(TCError::bad_request(
+                "an ordinary PUT or DELETE request requires an explicit body",
             ));
         }
 
-        self.deadline().check()?;
-        self.application_admission().acquire(bytes).await
+        let (body, application) = if let Some((input, exact)) = input {
+            let (bytes, permit) = self
+                .kernel
+                .admit_body(installation, exact, deadline)
+                .await?;
+
+            self.txn.check_scope(deadline)?;
+
+            let result = deadline
+                .wait(build(input, &self.txn, bytes, installation))
+                .await?;
+
+            self.txn.check_scope(deadline)?;
+
+            match result {
+                Ok(state) => (Some(state), permit),
+                Err(error) => return Ok(Err(error)),
+            }
+        } else {
+            (None, None)
+        };
+
+        let method = self.method;
+        if method == Method::Get {
+            let read = self
+                .kernel
+                .execute(&self.target, self.txn.clone(), method, body);
+
+            let state = deadline.run(Box::pin(read)).await;
+            let state = state.map_err(|error| self.txn.storage_error(error))?;
+            deadline.check()?;
+
+            return Ok(Ok(Some(self.into_response(state))));
+        }
+
+        let kernel = self.kernel.clone();
+        let (state, txn, (permit, _application)) = self
+            .kernel
+            .run_mutation(
+                self.txn,
+                (self.admission, application),
+                move |txn| async move { kernel.execute(&self.target, txn, method, body).await },
+            )
+            .await?;
+
+        Ok(Ok(installation
+            .is_none()
+            .then(|| BoundResponse::new(state, txn, permit))))
     }
 
-    /// Execute once and complete the owning decision before returning a projection.
-    pub async fn execute_bound(self, body: Option<State>) -> TCResult<Option<BoundResponse>> {
-        self.txn.check_request()?;
-        let deadline = self.deadline();
-        let request = self;
-        let application = matches!(request.body_contract, BodyContract::Installation(_));
-        let kernel = request.kernel.clone();
+    pub(crate) fn into_response(self, state: State) -> BoundResponse {
+        BoundResponse::new(state, self.txn, self.admission)
+    }
+}
+
+impl Kernel {
+    /// Execute a native request and release request admission at handoff.
+    ///
+    /// Both input callbacks run within the producing transaction's deadline.
+    /// Prepare determines presence and length before build consumes the input.
+    pub async fn request<I, E>(
+        &self,
+        deadline: crate::Deadline,
+        method: Method,
+        path: &str,
+        bearer: Option<String>,
+        prepare: impl AsyncFnOnce(Option<pathlink::Label>) -> Result<Option<(I, Option<usize>)>, E>,
+        build: impl AsyncFnOnce(I, &TxnHandle, usize, Option<pathlink::Label>) -> Result<State, E>,
+    ) -> TCResult<Result<Option<super::NativeResponse>, E>> {
+        self.begin_request_at(deadline, method, path, bearer)
+            .await?
+            .execute(prepare, build)
+            .await
+            .map(|response| response.map(|result| result.map(BoundResponse::into_native)))
+    }
+
+    /// Retain admission through the decision even when the caller stops waiting.
+    pub(crate) async fn run_mutation<T: Send + 'static, A: Send + 'static, F>(
+        &self,
+        txn: TxnHandle,
+        admission: A,
+        execute: impl FnOnce(TxnHandle) -> F,
+    ) -> TCResult<(T, TxnHandle, A)>
+    where
+        F: Future<Output = TCResult<T>> + Send + 'static,
+    {
+        let deadline = txn.deadline();
+        let kernel = self.clone();
+        let execution = Box::pin(execute(txn.clone()));
         let (mut response, result) = tokio::sync::oneshot::channel();
 
-        // The host retains admission through cleanup. Closing the receiver cancels
-        // execution, but cannot cancel a decision which has already begun.
         tokio::spawn(async move {
             let work = async {
-                let result = request.execute_owned(body, &mut response).await;
-                let _ = response.send(result.map(|state| {
-                    state
-                        .filter(|_| !application)
-                        .map(|state| request.into_response(state))
-                }));
+                // Drop execution and all its call tokens before sealing the coordinator.
+                // Disconnects cancel ordinary work, never a signed decision.
+                let locked = txn.is_locked();
+                let result = tokio::select! {
+                    biased;
+                    _ = response.closed(), if !locked => Err(TCError::conflict("request execution cancelled")),
+                    result = deadline.run(execution) => result,
+                }.map_err(|error| txn.storage_error(error));
+
+                let result = if locked || txn.is_locked() {
+                    result
+                } else {
+                    kernel.complete(&txn, result).await
+                };
+
+                match result {
+                    Ok(value) => {
+                        let _ = response.send(Ok((value, txn, admission)));
+                    }
+                    Err(error) => {
+                        // Fail fast while retaining admission and shutdown ownership
+                        // until all local applications started by this request finish.
+                        let _ = response.send(Err(error));
+                        txn.drain_applications().await;
+                    }
+                }
             };
 
             if std::panic::AssertUnwindSafe(work)
@@ -215,79 +243,39 @@ impl BoundRequest {
             }
         });
 
-        // The caller keeps its original deadline even while host cleanup continues.
-        deadline
-            .run(async {
-                result
-                    .await
-                    .map_err(|_| tc_error::TCError::internal("request worker stopped"))?
-            })
-            .await
+        let completed = deadline
+            .wait(result)
+            .await?
+            .map_err(|_| TCError::internal("request worker stopped"))??;
+
+        deadline.check()?;
+        Ok(completed)
     }
 
-    async fn execute_owned(
-        &self,
-        body: Option<State>,
-        response: &mut tokio::sync::oneshot::Sender<TCResult<Option<BoundResponse>>>,
-    ) -> tc_error::TCResult<Option<State>> {
-        let locked = self.txn.is_locked();
-        let ordinary_mutation =
-            matches!(self.method, Method::Put | Method::Post | Method::Delete) && !locked;
-
-        // Retain the measured native dispatch boxing boundary. Drop all local
-        // execution work before rollback on errors or cancellation. Panics resume
-        // into the fatal worker boundary in unwinding test harnesses.
-        let result = {
-            let execution = self.deadline().run(Box::pin(self.kernel.execute(
-                &self.target,
-                self.txn.clone(),
-                self.method,
-                body,
-            )));
-
-            tokio::select! {
-                biased;
-                _ = response.closed(), if !locked => Err(tc_error::TCError::conflict("request execution cancelled")),
-                result = execution => result,
-            }
-        };
-
-        let result = result.map_err(|error| self.txn.storage_error(error));
-        match result {
-            Ok(state) if ordinary_mutation && !self.txn.is_locked() => {
-                // Commit errors must never select rollback.
-                self.deadline()
-                    .run(Box::pin(self.kernel.coordinate(
-                        &self.txn,
-                        crate::txn::TransactionOutcome::Commit,
-                        true,
-                    )))
+    async fn complete<T>(&self, txn: &TxnHandle, result: TCResult<T>) -> TCResult<T> {
+        // An immediately ready poll can finish past timeout_at's deadline.
+        // Check once before signing. A selected decision is irrevocable.
+        match result.and_then(|value| txn.deadline().check().map(|()| value)) {
+            Ok(value) => {
+                // Commit failure cannot select a second outcome.
+                txn.deadline()
+                    .run(Box::pin(txn.coordinate(TransactionOutcome::Commit)))
                     .await?;
 
-                Ok(state)
+                Ok(value)
             }
-            Err(error) if ordinary_mutation && !self.txn.is_locked() => {
-                let txn = self.txn.for_cleanup(self.kernel.deadline());
-                if let Err(rollback) = txn
+            Err(error) => {
+                let cleanup = txn.for_cleanup(self.deadline());
+                if let Err(rollback) = cleanup
                     .deadline()
-                    .run(Box::pin(self.kernel.coordinate(
-                        &txn,
-                        crate::txn::TransactionOutcome::Rollback,
-                        true,
-                    )))
+                    .run(Box::pin(cleanup.coordinate(TransactionOutcome::Rollback)))
                     .await
                 {
-                    self.kernel
-                        .fatal_recovery(format!("rollback after {error} failed: {rollback}; execution causes: {:?}; rollback causes: {:?}", error.causes(), rollback.causes()));
+                    self.fatal_recovery(format!("rollback after {error} failed: {rollback}; execution causes: {:?}; rollback causes: {:?}", error.causes(), rollback.causes()));
                 }
 
                 Err(error)
             }
-            result => result,
         }
-    }
-
-    pub(crate) fn into_response(self, state: State) -> BoundResponse {
-        BoundResponse::new(state, self.txn, self.kernel, self.admission)
     }
 }

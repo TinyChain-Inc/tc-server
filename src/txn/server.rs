@@ -1,18 +1,21 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use futures::FutureExt;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tc_error::{TCError, TCResult};
 use tc_ir::{NetworkTime, TxnId};
-use tokio::time::Instant;
+use tokio::{sync::oneshot, time::Instant};
 
-use super::handle::ClaimContext;
-use super::{TxnConfig, TxnHandle};
-use crate::auth::{AuthContext, TokenVerifier};
+use super::{TxnConfig, TxnHandle, handle::Origin, token::Authority};
+use crate::auth::{AuthContext, SignedToken};
 
 const CLOCK_SKEW_GRACE: Duration = Duration::from_secs(3);
 
@@ -23,14 +26,23 @@ pub enum TransactionOutcome {
 }
 
 impl TransactionOutcome {
-    pub(crate) fn from_method(method: tc_ir::Method) -> Option<Self> {
+    pub(crate) fn validate(method: tc_ir::Method, has_body: bool) -> TCResult<Self> {
+        if has_body {
+            return Err(TCError::conflict(
+                "a transaction decision cannot have a body",
+            ));
+        }
+
         match method {
-            tc_ir::Method::Put => Some(Self::Commit),
-            tc_ir::Method::Delete => Some(Self::Rollback),
-            _ => None,
+            tc_ir::Method::Put => Ok(Self::Commit),
+            tc_ir::Method::Delete => Ok(Self::Rollback),
+            _ => Err(TCError::conflict(
+                "a locked transaction accepts only bodyless PUT or DELETE",
+            )),
         }
     }
 
+    #[cfg(feature = "http-client")]
     pub(crate) fn method(self) -> tc_ir::Method {
         match self {
             Self::Commit => tc_ir::Method::Put,
@@ -48,13 +60,15 @@ pub(crate) struct TxnServer {
     state: Arc<TxnState>,
 }
 
+type ResultTimers = BTreeMap<(Instant, usize), Weak<dyn Expire>>;
+
 struct TxnState {
     config: TxnConfig,
-    allocation: Arc<tokio::sync::Mutex<()>>,
     inner: Mutex<Inner>,
     notify: tokio::sync::Notify,
+    results: Mutex<ResultTimers>,
+    results_changed: tokio::sync::Notify,
     published: AtomicBool,
-    verifier: Arc<dyn TokenVerifier>,
     stop: tokio_util::sync::CancellationToken,
     worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -64,9 +78,43 @@ struct Inner {
     finalizing: Option<TxnId>,
     latest_finalized: Option<TxnId>,
     last_allocated: Option<TxnId>,
+    // While a publication is in flight, the publisher owns the next group too.
+    pending: Option<Vec<Allocation>>,
+}
+
+struct Allocation {
+    deadline: crate::Deadline,
+    signed: Option<Weak<SignedToken>>,
+    admission: Weak<dyn Send + Sync>,
+    reply: oneshot::Sender<TCResult<(TxnId, bool)>>,
+}
+
+impl Allocation {
+    fn prepare(&self, server: &TxnServer, previous: Option<TxnId>) -> TCResult<(TxnId, bool)> {
+        self.deadline.check()?;
+        let id = server.next_id(previous)?;
+        let read_only = if let Some(signed) = &self.signed {
+            let signed = signed
+                .upgrade()
+                .ok_or_else(|| TCError::conflict("allocation cancelled"))?;
+
+            Authority::parse(id, signed)?.read_only
+        } else {
+            false
+        };
+
+        self.deadline.check()?;
+        Ok((id, read_only))
+    }
 }
 
 impl Inner {
+    fn retrying(&self) -> bool {
+        self.active
+            .first_key_value()
+            .is_some_and(|(_, active)| active.retry.is_some())
+    }
+
     fn check_cutoff(&self, id: TxnId) -> TCResult<()> {
         let cutoff = self.latest_finalized.max(self.finalizing);
         if cutoff.is_some_and(|cutoff| id <= cutoff) {
@@ -75,11 +123,57 @@ impl Inner {
 
         Ok(())
     }
+
+    fn admit(&mut self, id: TxnId, cutoff: Instant) -> TCResult<&mut Active> {
+        self.check_cutoff(id)?;
+
+        Ok(self.active.entry(id).or_insert_with(|| Active {
+            calls: tokio_util::task::TaskTracker::new(),
+            cutoff,
+            retry: None,
+        }))
+    }
+}
+
+/// Release idle resources before waiting for transaction quiescence.
+pub(crate) trait Expire: Send + Sync {
+    /// Called under the scheduler lock. Do not release resources or wake readers here.
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn expire(&self);
+}
+
+pub(crate) struct ResultRegistration {
+    state: Weak<TxnState>,
+    deadline: Instant,
+    extension: Option<Instant>,
+    slot: Weak<dyn Expire>,
+}
+
+impl ResultRegistration {
+    pub(crate) fn server(&self) -> Option<TxnServer> {
+        self.state.upgrade().map(|state| TxnServer { state })
+    }
+}
+
+impl Drop for ResultRegistration {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            let mut results = state.results.lock();
+            let address = self.slot.as_ptr().addr();
+            results.remove(&(self.deadline, address));
+            if let Some(extension) = self.extension {
+                results.remove(&(extension, address));
+            }
+        }
+    }
 }
 
 struct Active {
     calls: tokio_util::task::TaskTracker,
-    expires: Instant,
+    cutoff: Instant,
     retry: Option<Instant>,
 }
 
@@ -101,27 +195,21 @@ impl TxnServer {
         self.state.config.protocol()
     }
 
-    pub(crate) fn verifier(&self) -> &Arc<dyn TokenVerifier> {
-        &self.state.verifier
-    }
-
-    pub(crate) async fn load(
-        config: TxnConfig,
-        verifier: Arc<dyn TokenVerifier>,
-    ) -> TCResult<Self> {
+    pub(crate) async fn load(config: TxnConfig) -> TCResult<Self> {
         let server = Self {
             state: Arc::new(TxnState {
                 config,
-                allocation: Arc::new(tokio::sync::Mutex::new(())),
                 inner: Mutex::new(Inner {
                     active: BTreeMap::new(),
                     finalizing: None,
                     latest_finalized: None,
                     last_allocated: None,
+                    pending: None,
                 }),
                 notify: tokio::sync::Notify::new(),
+                results: Mutex::default(),
+                results_changed: tokio::sync::Notify::new(),
                 published: AtomicBool::new(false),
-                verifier,
                 stop: tokio_util::sync::CancellationToken::new(),
                 worker: tokio::sync::Mutex::new(None),
             }),
@@ -131,94 +219,148 @@ impl TxnServer {
         Ok(server)
     }
 
-    pub(crate) fn bind_existing(
+    pub(crate) async fn bind_existing<A>(
         &self,
         id: TxnId,
-        token: Option<&AuthContext>,
-        kernel: Arc<crate::kernel::KernelInner>,
-    ) -> TCResult<TxnHandle> {
-        self.check_ready()?;
-        self.check_inbound(id)?;
-        let auth = token.ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
-        let signed = auth
-            .signed()
-            .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
-
-        let (claims, snapshot) = ClaimContext::verified(id, Arc::clone(signed))
-            .map_err(|_| TCError::unauthorized("invalid transaction authority"))?;
-
-        self.handle(
-            id,
-            false,
-            Some((auth, snapshot.read_only, claims)),
-            kernel,
-            false,
-        )
-    }
-
-    pub(crate) async fn bind_new<A: Send + 'static>(
-        &self,
         token: Option<AuthContext>,
         kernel: Arc<crate::kernel::KernelInner>,
         deadline: crate::Deadline,
-        admission: A,
+        admit: impl AsyncFnOnce(bool) -> TCResult<A>,
     ) -> TCResult<(TxnHandle, A)> {
-        self.check_ready()?;
-        let allocation = deadline
-            .wait(Arc::clone(&self.state.allocation).lock_owned())
-            .await?;
+        self.check_inbound(id)?;
+        let mut auth =
+            token.ok_or_else(|| TCError::unauthorized("missing transaction authority"))?;
 
-        deadline.check()?;
-        self.check_ready()?;
+        let signed = auth
+            .take_signed()
+            .ok_or_else(|| TCError::unauthorized("missing signed transaction authority"))?;
 
-        let id = self.next_id();
-        let read_only = token
-            .as_ref()
-            .and_then(AuthContext::signed)
-            .map(|signed| super::protocol_snapshot(id, signed))
-            .transpose()?
-            .is_some_and(|claims| claims.read_only);
+        let claims = Authority::verified(id, signed)
+            .map_err(|_| TCError::unauthorized("invalid transaction authority"))?;
 
-        deadline.check()?;
+        let admission = admit(claims.decision.is_some()).await?;
+        let txn = self.handle(
+            id,
+            Origin::Participant,
+            Some((auth, claims.read_only, Some(Arc::new(claims)))),
+            kernel,
+            deadline,
+        )?;
 
-        let server = self.clone();
-        // Publication holds admission through completion even if the caller times out.
-        let publish = tokio::spawn(async move {
-            let _allocation = allocation;
-            server.publish_id(id).await?;
-            Ok::<_, TCError>(admission)
-        });
-
-        let admission = match deadline.wait(publish).await? {
-            Ok(result) => result?,
-            Err(error) => {
-                self.fatal_recovery(format!("allocation publication task failed: {error}"))
-            }
-        };
-
-        deadline.check()?;
-        let context = token
-            .as_ref()
-            .map(|auth| (auth, read_only, ClaimContext::default()));
-
-        let txn = self.handle(id, true, context, kernel, false)?;
         Ok((txn, admission))
     }
 
-    fn check_ready(&self) -> TCResult<()> {
-        self.is_ready()
-            .then_some(())
-            .ok_or_else(storage_unavailable)
+    pub(crate) async fn bind_new(
+        &self,
+        mut token: Option<AuthContext>,
+        kernel: Arc<crate::kernel::KernelInner>,
+        deadline: crate::Deadline,
+        admission: &Arc<impl Send + Sync + 'static>,
+    ) -> TCResult<TxnHandle> {
+        let signed = token.as_mut().and_then(AuthContext::take_signed);
+        let (id, read_only) = self
+            .allocate_request(deadline, signed.as_ref(), admission)
+            .await?;
+
+        let context = token.map(|auth| (auth, read_only, None));
+
+        self.handle(id, Origin::Request, context, kernel, deadline)
+    }
+
+    async fn allocate_request<A: Send + Sync + 'static>(
+        &self,
+        deadline: crate::Deadline,
+        signed: Option<&Arc<SignedToken>>,
+        admission: &Arc<A>,
+    ) -> TCResult<(TxnId, bool)> {
+        deadline.check()?;
+        let (reply, result) = oneshot::channel();
+        let request = Allocation {
+            deadline,
+            signed: signed.map(Arc::downgrade),
+            admission: Arc::downgrade(admission) as Weak<dyn Send + Sync>,
+            reply,
+        };
+
+        {
+            let mut inner = self.state.inner.lock();
+            if !self.ready(&inner) {
+                return Err(storage_unavailable());
+            }
+
+            let pending = inner.pending.get_or_insert_with(|| {
+                let server = self.clone();
+                tokio::spawn(async move { server.publish_requests().await });
+                Vec::new()
+            });
+
+            push_live(pending, request, |request| !request.reply.is_closed());
+        }
+
+        let result = deadline.wait(result).await?.unwrap_or_else(|err| {
+            self.fatal_recovery(format!("allocation publisher stopped: {err}"))
+        })?;
+
+        deadline.check()?;
+        Ok(result)
+    }
+
+    async fn publish_requests(&self) {
+        let mut requests = Vec::new();
+        let mut group = Vec::new();
+        loop {
+            {
+                let mut inner = self.state.inner.lock();
+                let pending = inner.pending.as_mut().expect("one allocation publisher");
+                if pending.is_empty() {
+                    inner.pending = None;
+                    return;
+                }
+
+                std::mem::swap(&mut requests, pending);
+            }
+
+            let mut latest = None;
+            for request in requests.drain(..) {
+                if request.reply.is_closed() {
+                    continue;
+                }
+
+                // Publication takes over the permit and shutdown guard only for
+                // callers still waiting when their group starts.
+                let Some(admission) = request.admission.upgrade() else {
+                    continue;
+                };
+
+                match request.prepare(self, latest) {
+                    Ok((id, read_only)) => {
+                        latest = Some(id);
+                        group.push((request.reply, admission, id, read_only));
+                    }
+                    Err(error) => {
+                        let _ = request.reply.send(Err(error));
+                    }
+                }
+            }
+
+            if let Some(id) = latest {
+                let published = self.publish_id(id).await;
+                for (reply, admission, id, read_only) in group.drain(..) {
+                    drop(admission);
+                    let _ = reply.send(published.clone().map(|()| (id, read_only)));
+                }
+            }
+        }
     }
 
     pub(crate) fn bind_seed(
         &self,
         txn_id: TxnId,
         kernel: Arc<crate::kernel::KernelInner>,
+        deadline: crate::Deadline,
     ) -> TCResult<TxnHandle> {
-        self.check_ready()?;
         self.check_inbound(txn_id)?;
-        self.handle(txn_id, false, None, kernel, false)
+        self.handle(txn_id, Origin::Participant, None, kernel, deadline)
     }
 
     /// Only startup recovery of validated Chain records may bind expired IDs.
@@ -228,17 +370,17 @@ impl TxnServer {
         txn_id: TxnId,
         kernel: Arc<crate::kernel::KernelInner>,
     ) -> TCResult<TxnHandle> {
-        use tc_collection::StorageContext;
-
         if self.state.published.load(Ordering::Acquire) {
             return Err(TCError::conflict("recovery requires an unpublished host"));
         }
 
-        let mut txn = self.handle(txn_id, false, None, kernel, true)?;
-        // Startup replay is an unpublished inspection/recovery capability, not
-        // ordinary host execution. Its errors must prevent publication.
-        txn.recovering = true;
-        Ok(txn.subcontext_unique())
+        self.handle(
+            txn_id,
+            Origin::Recovery,
+            None,
+            kernel,
+            self.resources().deadline(),
+        )
     }
 
     pub(crate) async fn finish_recovery(&self) -> TCResult<()> {
@@ -256,16 +398,15 @@ impl TxnServer {
     fn handle(
         &self,
         id: TxnId,
-        autocommit: bool,
-        context: Option<(&AuthContext, bool, ClaimContext)>,
+        origin: Origin,
+        context: Option<(AuthContext, bool, Option<Arc<Authority>>)>,
         kernel: Arc<crate::kernel::KernelInner>,
-        recovering: bool,
+        deadline: crate::Deadline,
     ) -> TCResult<TxnHandle> {
-        let rollback = context
-            .as_ref()
-            .is_some_and(|(_, _, claims)| claims.is_rollback());
+        let recovering = origin == Origin::Recovery;
+        let deadline = deadline.instant();
 
-        let (expires, cutoff, activity) = {
+        let (times, activity, wake) = {
             let mut inner = self.state.inner.lock();
             if !recovering && !self.ready(&inner) {
                 return Err(storage_unavailable());
@@ -274,51 +415,148 @@ impl TxnServer {
             let cutoff = inner
                 .active
                 .get(&id)
-                .map_or_else(|| self.expiry(id), |active| active.expires);
+                .map_or_else(|| self.cutoff_instant(id), |active| active.cutoff);
 
             let expires = if recovering {
-                self.resources().deadline().instant()
+                deadline
             } else {
                 cutoff - CLOCK_SKEW_GRACE
             };
 
-            if !recovering && (if rollback { cutoff } else { expires }) <= Instant::now() {
+            let until = if context
+                .as_ref()
+                .and_then(|(_, _, claims)| claims.as_ref())
+                .is_some_and(|claims| claims.decision == Some(TransactionOutcome::Rollback))
+            {
+                cutoff
+            } else {
+                expires
+            };
+
+            if until <= Instant::now() {
                 return Err(TCError::conflict("transaction has expired"));
             }
 
-            let active = self.admit(&mut inner, id)?;
+            // A new earliest ID changes the cutoff timer.
+            let wake = inner
+                .active
+                .first_key_value()
+                .is_none_or(|(first, _)| id < *first);
+
+            let active = inner.admit(id, cutoff)?;
             if active.calls.is_closed() {
                 return Err(TCError::conflict("transaction has expired"));
             }
 
-            (expires, cutoff, active.calls.token())
+            let times = (expires, cutoff, crate::Deadline::at(deadline.min(until)));
+            (times, active.calls.token(), wake)
         };
 
-        self.state.notify.notify_one();
+        if wake {
+            self.state.notify.notify_one();
+        }
+
         Ok(TxnHandle::new(
             id,
             self.clone(),
             kernel,
             context,
-            autocommit,
-            (expires, cutoff),
+            origin,
+            times,
             activity,
         ))
     }
 
-    fn admit<'a>(&self, inner: &'a mut Inner, id: TxnId) -> TCResult<&'a mut Active> {
-        inner.check_cutoff(id)?;
+    pub(crate) fn retain_result(
+        &self,
+        id: Option<TxnId>,
+        deadline: crate::Deadline,
+        extension: Option<crate::Deadline>,
+        result: &Arc<impl Expire + 'static>,
+    ) -> Option<ResultRegistration> {
+        let inner = id.map(|_| self.state.inner.lock());
+        if deadline.is_expired()
+            || inner.as_ref().zip(id).is_some_and(|(inner, id)| {
+                inner
+                    .active
+                    .get(&id)
+                    .is_none_or(|active| active.calls.is_closed())
+            })
+        {
+            drop(inner);
+            result.expire();
+            return None;
+        }
 
-        Ok(inner.active.entry(id).or_insert_with(|| Active {
-            calls: tokio_util::task::TaskTracker::new(),
-            expires: self.expiry(id),
-            retry: None,
-        }))
+        // Register while the transaction is still open. Expiry releases the
+        // result outside both locks, before cutoff waits for active readers.
+        let slot = Arc::downgrade(result);
+        let slot: Weak<dyn Expire> = slot;
+        let key = (deadline.instant(), slot.as_ptr().addr());
+        let mut results = self.state.results.lock();
+        let earlier = results
+            .first_key_value()
+            .is_none_or(|(first, _)| key < *first);
+
+        results.insert(key, slot.clone());
+        if earlier {
+            self.state.results_changed.notify_one();
+        }
+
+        Some(ResultRegistration {
+            state: Arc::downgrade(&self.state),
+            deadline: key.0,
+            extension: extension
+                .map(crate::Deadline::instant)
+                .filter(|time| *time > key.0),
+            slot,
+        })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn allocate(&self) -> TCResult<TxnId> {
-        self.allocate_ownerless().await
+    fn expire_results_at(&self, now: Instant) -> Option<Instant> {
+        loop {
+            let (result, extended) = {
+                let mut results = self.state.results.lock();
+                let (&(time, address), _) = results.first_key_value()?;
+                if time > now {
+                    return Some(time);
+                }
+
+                let (_, slot) = results.pop_first().expect("first result");
+                let result = slot.upgrade();
+                let next = result
+                    .as_ref()
+                    .and_then(|result| result.next_deadline())
+                    .filter(|next| *next > now);
+
+                if let Some(next) = next {
+                    results.insert((next, address), slot);
+                }
+
+                (result, next.is_some())
+            };
+
+            if let Some(result) = result.filter(|_| !extended) {
+                result.expire();
+            }
+        }
+    }
+
+    async fn expire_results(&self) {
+        loop {
+            let next = self.expire_results_at(Instant::now());
+            tokio::select! {
+                _ = self.state.stop.cancelled() => return,
+                _ = Self::changed(&self.state.results_changed, next) => {}
+            }
+        }
+    }
+
+    pub(crate) fn revoke_results(&self) {
+        let results = std::mem::take(&mut *self.state.results.lock());
+        for result in results.into_values().filter_map(|slot| slot.upgrade()) {
+            result.expire();
+        }
     }
 
     /// Allocate the ordinary read transaction used by unpublished kernel construction.
@@ -327,48 +565,59 @@ impl TxnServer {
             return Err(TCError::conflict("bootstrap requires an unpublished host"));
         }
 
-        self.allocate_ownerless().await
-    }
-
-    async fn allocate_ownerless(&self) -> TCResult<TxnId> {
-        let _allocation = self.state.allocation.lock().await;
-        let id = self.next_id();
+        // Startup is the only allocator before publication.
+        let id = self.next_id(None)?;
         self.publish_id(id).await?;
-        self.admit(&mut self.state.inner.lock(), id)?;
+        self.state.inner.lock().admit(id, self.cutoff_instant(id))?;
         self.state.notify.notify_one();
         Ok(id)
     }
 
-    fn next_id(&self) -> TxnId {
-        let inner = self.state.inner.lock();
+    fn next_id(&self, previous: Option<TxnId>) -> TCResult<TxnId> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64;
+            .unwrap_or_default();
 
-        let floor = inner
-            .last_allocated
-            .max(inner.latest_finalized)
-            .max(inner.finalizing);
-
-        let (timestamp, nonce) = match floor {
-            Some(floor) if now <= floor.timestamp().as_nanos() => {
-                if floor.nonce() == u16::MAX {
-                    (floor.timestamp().as_nanos().saturating_add(1), 0)
-                } else {
-                    (floor.timestamp().as_nanos(), floor.nonce() + 1)
-                }
+        let floor = {
+            let inner = self.state.inner.lock();
+            if inner.retrying() {
+                return Err(storage_unavailable());
             }
-            _ => (now, 0),
+
+            previous
+                .max(inner.last_allocated)
+                .max(inner.latest_finalized)
+                .max(inner.finalizing)
         };
 
+        let unavailable = || {
+            TCError::new(
+                tc_error::ErrorKind::Unavailable,
+                "cannot allocate a transaction within the host clock-skew allowance",
+            )
+        };
+
+        let nanos = u64::try_from(now.as_nanos()).map_err(|_| unavailable())?;
+        let (timestamp, nonce) = match floor {
+            Some(floor) if nanos <= floor.timestamp().as_nanos() => {
+                let timestamp = floor.timestamp().as_nanos();
+                let (nonce, carry) = floor.nonce().overflowing_add(1);
+                let timestamp = timestamp
+                    .checked_add(u64::from(carry))
+                    .ok_or_else(unavailable)?;
+
+                (timestamp, nonce)
+            }
+            _ => (nanos, 0),
+        };
+
+        if !valid_timestamp(timestamp, now) {
+            return Err(unavailable());
+        }
+
         let timestamp = NetworkTime::from_nanos(timestamp);
-        TxnId::from_parts(timestamp, nonce).with_trace(compute_trace(
-            self.state.config.protocol().actor_id(),
-            timestamp,
-            nonce,
-        ))
+        let trace = compute_trace(self.state.config.protocol().actor_id(), timestamp, nonce);
+        Ok(TxnId::from_parts(timestamp, nonce).with_trace(trace))
     }
 
     async fn publish_id(&self, id: TxnId) -> TCResult<()> {
@@ -401,10 +650,14 @@ impl TxnServer {
         assert!(worker.is_none(), "expiry starts once");
         let server = self.clone();
         *worker = Some(runtime.spawn(async move {
-            if std::panic::AssertUnwindSafe(server.run_expiry(finalize))
-                .catch_unwind()
-                .await
-                .is_err()
+            // Result deadlines remain live while an older transaction waits for
+            // quiescence or durable finalization.
+            if std::panic::AssertUnwindSafe(async {
+                tokio::join!(server.run_expiry(finalize), server.expire_results());
+            })
+            .catch_unwind()
+            .await
+            .is_err()
             {
                 server.fatal_recovery("canonical recovery required: finalizer worker panicked");
             }
@@ -433,19 +686,20 @@ impl TxnServer {
         Fut: std::future::Future<Output = TCResult<()>> + Send,
     {
         loop {
-            match self.next_expiry() {
-                Some(deadline) => tokio::select! {
-                    biased;
-                    _ = self.state.stop.cancelled() => return,
-                    _ = tokio::time::sleep_until(deadline) => self.expire_due(Instant::now(), &finalize).await,
-                    _ = self.state.notify.notified() => {}
-                },
-                None => tokio::select! {
-                    biased;
-                    _ = self.state.stop.cancelled() => return,
-                    _ = self.state.notify.notified() => {}
-                },
+            tokio::select! {
+                biased;
+                _ = self.state.stop.cancelled() => return,
+                _ = Self::changed(&self.state.notify, self.next_expiry()) => self.expire_due(Instant::now(), &finalize).await,
             }
+        }
+    }
+
+    async fn changed(notify: &tokio::sync::Notify, deadline: Option<Instant>) {
+        let notified = notify.notified();
+        if let Some(deadline) = deadline {
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        } else {
+            notified.await;
         }
     }
 
@@ -455,7 +709,7 @@ impl TxnServer {
             .lock()
             .active
             .first_key_value()
-            .map(|(_, active)| active.retry.unwrap_or(active.expires))
+            .map(|(_, active)| active.retry.unwrap_or(active.cutoff))
     }
 
     async fn expire_due<F, Fut>(&self, now: Instant, finalize: &F)
@@ -463,23 +717,20 @@ impl TxnServer {
         F: Fn(TxnId) -> Fut,
         Fut: std::future::Future<Output = TCResult<()>>,
     {
-        let due = {
+        let (cutoff, calls) = {
             let inner = self.state.inner.lock();
-            inner.active.first_key_value().and_then(|(id, active)| {
-                if active.retry.unwrap_or(active.expires) > now {
-                    return None;
-                }
+            let Some((&id, first)) = inner.active.first_key_value() else {
+                return;
+            };
 
-                // Binding and closure share this mutex. Existing capability clones
-                // retain tokens; no later binding can enter this transaction.
-                active.calls.close();
-                Some((*id, active.calls.clone()))
-            })
+            if first.retry.unwrap_or(first.cutoff) > now {
+                return;
+            }
+
+            first.calls.close();
+            (id, first.calls.clone())
         };
 
-        let Some((cutoff, calls)) = due else { return };
-
-        // Shutdown may stop this ownership wait, but never native materialization.
         tokio::select! {
             biased;
             _ = self.state.stop.cancelled() => return,
@@ -488,6 +739,7 @@ impl TxnServer {
 
         // Recheck the prefix after waiting, then seal it against new identities
         // through materialization and cleanup.
+        let now = now.max(Instant::now());
         let cutoff = {
             let mut inner = self.state.inner.lock();
             if inner
@@ -500,7 +752,7 @@ impl TxnServer {
 
             let mut last = cutoff;
             for (&id, active) in inner.active.range(cutoff..) {
-                if active.retry.unwrap_or(active.expires) > now || !active.calls.is_empty() {
+                if active.retry.unwrap_or(active.cutoff) > now || !active.calls.is_empty() {
                     break;
                 }
 
@@ -543,7 +795,13 @@ impl TxnServer {
             let mut inner = self.state.inner.lock();
             inner.latest_finalized = Some(cutoff);
             inner.finalizing = None;
-            inner.active.retain(|id, _| *id > cutoff);
+            while inner
+                .active
+                .first_key_value()
+                .is_some_and(|(&id, _)| id <= cutoff)
+            {
+                inner.active.pop_first();
+            }
         }
 
         self.state.notify.notify_one();
@@ -579,7 +837,7 @@ impl TxnServer {
             inner.last_allocated = last_allocated;
             for txn_id in workspaces.iter().copied() {
                 if latest_finalized.is_none_or(|cutoff| txn_id > cutoff) {
-                    self.admit(&mut inner, txn_id)?;
+                    inner.admit(txn_id, self.cutoff_instant(txn_id))?;
                 }
             }
         }
@@ -588,17 +846,20 @@ impl TxnServer {
     }
 
     fn check_inbound(&self, id: TxnId) -> TCResult<()> {
+        let inner = self.state.inner.lock();
+        if !self.ready(&inner) {
+            return Err(storage_unavailable());
+        }
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
 
-        if id.timestamp().as_nanos() == 0
-            || u128::from(id.timestamp().as_nanos()) > (now + CLOCK_SKEW_GRACE).as_nanos()
-        {
+        if !valid_timestamp(id.timestamp().as_nanos(), now) {
             return Err(TCError::bad_request("invalid transaction timestamp"));
         }
 
-        self.state.inner.lock().check_cutoff(id)
+        inner.check_cutoff(id)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -615,7 +876,7 @@ impl TxnServer {
         )
     }
 
-    fn expiry(&self, id: TxnId) -> Instant {
+    fn cutoff_instant(&self, id: TxnId) -> Instant {
         let remaining = (UNIX_EPOCH + self.cutoff_time(id))
             .duration_since(SystemTime::now())
             .unwrap_or_default();
@@ -624,12 +885,25 @@ impl TxnServer {
     }
 
     fn ready(&self, inner: &Inner) -> bool {
-        self.state.published.load(Ordering::Acquire)
-            && inner
-                .active
-                .first_key_value()
-                .is_none_or(|(_, active)| active.retry.is_none())
+        self.state.published.load(Ordering::Acquire) && !inner.retrying()
     }
+}
+
+// Reclaim cancelled entries before growing. Leave room for turnover so a
+// single cancellation cannot force a scan on every subsequent admission.
+fn push_live<T>(entries: &mut Vec<T>, entry: T, live: impl FnMut(&T) -> bool) {
+    if entries.len() == entries.capacity() {
+        entries.retain(live);
+        if entries.len() > entries.capacity() / 2 {
+            entries.reserve(entries.capacity());
+        }
+    }
+
+    entries.push(entry);
+}
+
+fn valid_timestamp(timestamp: u64, now: Duration) -> bool {
+    timestamp != 0 && u128::from(timestamp) <= (now + CLOCK_SKEW_GRACE).as_nanos()
 }
 
 fn storage_unavailable() -> TCError {
@@ -646,9 +920,6 @@ fn compute_trace(host_id: &str, timestamp: NetworkTime, nonce: u16) -> [u8; 32] 
     hasher.update(nonce.to_be_bytes());
     hasher.finalize().into()
 }
-
-#[cfg(test)]
-pub(super) use tests::test_verifier;
 
 #[cfg(test)]
 #[path = "../../tests/support/txn_server.rs"]

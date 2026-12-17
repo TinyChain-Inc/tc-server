@@ -1,38 +1,99 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+};
 
-use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
-use tc_ir::Scalar;
+use tc_ir::{Map, Scalar};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
-use super::dir::{DirEntry, Resolved};
-use super::replicas::replicas_link;
-use super::{Cluster, Dir, DirItem, replica_put_state};
+use super::{Cluster, Dir, DirItem, dir::DirEntry, replicas::replicas_link};
+use crate::{auth::SignedToken, replication::Replica};
+
+/// One bounded attempt, retained through publication and cancellation cleanup.
+pub(crate) struct Bootstrap {
+    kernel: crate::Kernel,
+    seed: String,
+    identity: Replica,
+    _slot: OwnedSemaphorePermit,
+    _request: TaskTrackerToken,
+}
+
+impl Bootstrap {
+    pub(crate) fn new(
+        kernel: crate::Kernel,
+        seed: &str,
+        identity: Replica,
+        slot: OwnedSemaphorePermit,
+        request: TaskTrackerToken,
+    ) -> Self {
+        Self {
+            kernel,
+            seed: seed.to_owned(),
+            identity,
+            _slot: slot,
+            _request: request,
+        }
+    }
+
+    async fn probe(
+        self: &Arc<Self>,
+        seed: &str,
+        resource: &pathlink::Link,
+        expected: Option<&Replica>,
+    ) -> TCResult<(crate::TxnHandle, BootstrapSession)> {
+        let (txn, owner) = self.kernel.bootstrap_txn(self).await?;
+        self.exchange(&txn, owner, seed, resource, expected).await
+    }
+
+    async fn exchange(
+        &self,
+        txn: &crate::TxnHandle,
+        owner: Arc<SignedToken>,
+        seed: &str,
+        resource: &pathlink::Link,
+        expected: Option<&Replica>,
+    ) -> TCResult<(crate::TxnHandle, BootstrapSession)> {
+        let (replica, auth, state_hash) = self
+            .kernel
+            .bootstrap_child(seed, txn, resource, &self.identity, &owner)
+            .await?;
+
+        if expected.is_some_and(|expected| expected != &replica) {
+            return Err(TCError::conflict("bootstrap peer identity changed"));
+        }
+
+        let token = Arc::clone(auth.signed().expect("verified bootstrap token"));
+        let txn = txn.adopt_claims(&replica, Some(resource.path()), auth)?;
+        Ok((
+            txn,
+            BootstrapSession {
+                owner,
+                token,
+                replica,
+                state_hash,
+            },
+        ))
+    }
+}
 
 pub(crate) struct BootstrapSession {
-    token: String,
-    replica: crate::replication::Replica,
+    // Descendants use the original owner proof without the parent's leadership.
+    owner: Arc<SignedToken>,
+    token: Arc<SignedToken>,
+    replica: Replica,
     state_hash: [u8; 32],
 }
 
 impl BootstrapSession {
-    pub(crate) fn new(
-        token: String,
-        replica: crate::replication::Replica,
-        state_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            token,
-            replica,
-            state_hash,
-        }
+    #[cfg(test)]
+    pub(crate) fn with_hash(self, state_hash: [u8; 32]) -> Self {
+        Self { state_hash, ..self }
     }
 
     pub(crate) fn token(&self) -> &str {
-        &self.token
-    }
-
-    pub(crate) fn replica(&self) -> &crate::replication::Replica {
-        &self.replica
+        self.token.jwt()
     }
 
     pub(crate) fn state_hash(&self) -> [u8; 32] {
@@ -48,190 +109,205 @@ impl<T: DirItem> DirEntry<T> {
         session: &BootstrapSession,
     ) -> TCResult<()> {
         match self {
-            Self::Item(cluster) => T::synchronize(cluster, txn, seed, session).await,
+            Self::Item(cluster) => cluster.state().synchronize(txn, seed, session).await,
             Self::Dir(_) => Ok(()),
         }
     }
 }
 
-impl<T: Clone> Cluster<T> {
-    async fn adopt_seed(
-        &self,
-        txn: &crate::TxnHandle,
-        seed: &crate::replication::Replica,
-    ) -> TCResult<crate::TxnHandle> {
-        self.stage_seed(txn, seed).await?;
-        let (txn, _call) = self.enter(txn).await?;
-        Ok(txn)
-    }
-
-    async fn stage_seed(
-        &self,
-        txn: &crate::TxnHandle,
-        seed: &crate::replication::Replica,
-    ) -> TCResult<()> {
-        if txn.is_locked()
-            || txn.leader(self.path()) != Some((seed.host.clone(), seed.actor_id.clone()))
-        {
-            return Err(TCError::unauthorized(
-                "bootstrap resource leader does not match its seed",
-            ));
-        }
-
-        // The encrypted handshake authenticates this seed before restoration.
-        // Ordinary membership updates still verify the completed resource hash.
-        match self.replicas.entry(txn.id(), seed.endpoint.clone()).await? {
-            txn_lock::map::Entry::Vacant(entry) => {
-                entry.insert(seed.clone())?;
-            }
-            txn_lock::map::Entry::Occupied(entry) if *entry.get() == *seed => {}
-            txn_lock::map::Entry::Occupied(_) => {
-                return Err(TCError::conflict("replica endpoint has another identity"));
-            }
-        }
-
-        Ok(())
-    }
-}
-
 impl<T: DirItem> Cluster<Dir<T>> {
-    pub(crate) async fn bootstrap_resource(
-        &self,
-        kernel: &crate::Kernel,
-        seed: &str,
+    pub(crate) async fn bootstrap_resource<
+        R: Send + 'static,
+        F: Future<Output = TCResult<R>> + Send + 'static,
+    >(
+        self: &Arc<Self>,
+        attempt: &Arc<Bootstrap>,
         resource: &pathlink::Link,
-        identity: &crate::replication::Replica,
-    ) -> TCResult<(crate::TxnHandle, BootstrapSession, DirEntry<T>)> {
-        // Introduce the joining owner's key to every existing peer before a
-        // later transaction can deliver that owner's signed decision to it.
-        let (_probe, probe_txn, expected) =
-            kernel.bootstrap_probe(seed, resource, identity).await?;
-
+        installation: Option<pathlink::Label>,
+        apply: impl FnOnce(crate::TxnHandle, BootstrapSession, DirEntry<T>, Vec<Replica>, usize) -> F
+        + Send
+        + 'static,
+    ) -> TCResult<R> {
+        // Each preflight ends before the next identity is allocated.
         let replicas = replicas_link(resource.path());
-        let peers = seed_replicas(seed, expected.token(), &probe_txn, &replicas).await?;
+        let (expected, peers) = {
+            let (txn, session) = attempt.probe(&attempt.seed, resource, None).await?;
+            let peers = seed_replicas(&attempt.seed, session.token(), &txn, &replicas).await?;
+            (session, peers)
+        };
 
         for peer in &peers {
-            if peer.host == identity.host && peer.actor_id == identity.actor_id {
+            if peer.host() == attempt.identity.host()
+                && peer.actor_id() == attempt.identity.actor_id()
+            {
                 continue;
             }
 
-            let (_request, _txn, observed) = kernel
-                .bootstrap_probe(&peer.endpoint, resource, identity)
-                .await?;
-
-            if observed.replica() != peer || observed.state_hash() != expected.state_hash() {
+            let (_, observed) = attempt.probe(peer.endpoint(), resource, Some(peer)).await?;
+            if observed.state_hash() != expected.state_hash() {
                 return Err(TCError::conflict(
                     "bootstrap peers have inconsistent identities or state",
                 ));
             }
         }
 
-        let (_request, txn, session) = kernel.bootstrap_probe(seed, resource, identity).await?;
-        let current = seed_replicas(seed, session.token(), &txn, &replicas).await?;
-        if current != peers
-            || session.replica() != expected.replica()
-            || session.state_hash() != expected.state_hash()
-        {
+        let (txn, session) = attempt
+            .probe(&attempt.seed, resource, Some(&expected.replica))
+            .await?;
+
+        let current = seed_replicas(&attempt.seed, session.token(), &txn, &replicas).await?;
+        if current != peers || session.state_hash() != expected.state_hash() {
             return Err(TCError::conflict(
                 "replica membership or state changed during bootstrap",
             ));
         }
+
+        // Reserve one definition before staging anything. The copy installs
+        // sequentially, so the same lease covers the whole namespace decision.
+        let (limit, bytes) = attempt
+            .kernel
+            .admit_body(installation, None, txn.deadline())
+            .await?;
 
         let suffix = resource
             .path()
             .strip_prefix(self.path().as_ref())
             .ok_or_else(|| TCError::not_found("bootstrap resource"))?;
 
-        let entry = self.clone().lookup(&txn, suffix).await?.into_exact()?;
-        let txn = match &entry {
-            DirEntry::Dir(cluster) => cluster.adopt_seed(&txn, session.replica()).await?,
-            DirEntry::Item(cluster) => cluster.adopt_seed(&txn, session.replica()).await?,
-        };
+        let entry = txn
+            .deadline()
+            .run(
+                self.clone()
+                    .lookup_exact(&txn, suffix, || TCError::not_found("bootstrap resource")),
+            )
+            .await?;
 
-        Ok((txn, session, entry))
+        // Publish the authenticated seed to this transaction before it can deliver
+        // a decision. No suspension between staging and handing work to the host.
+        txn.deadline()
+            .run(async {
+                with_cluster!(&entry, cluster => cluster.add_replica(&txn, session.replica.clone()).await)
+            })
+            .await?;
+
+        let (result, _, _) = attempt
+            .kernel
+            .run_mutation(txn, (Arc::clone(attempt), bytes), move |work| async move {
+                with_cluster!(entry, cluster, wrap => cluster
+                    .with_txn(&work, |cluster, txn| apply(txn, session, wrap(cluster), current, limit))
+                    .await)
+            })
+            .await?;
+
+        Ok(result)
     }
 
     pub(crate) async fn bootstrap(
-        &self,
-        kernel: &crate::Kernel,
-        seed: &str,
-        identity: &crate::replication::Replica,
+        self: &Arc<Self>,
+        attempt: &Arc<Bootstrap>,
     ) -> TCResult<BTreeSet<String>> {
         let root = pathlink::Link::from(self.path().clone());
-        let (txn, session, _) = self
-            .bootstrap_resource(kernel, seed, &root, identity)
-            .await?;
-
-        let resources = seed_tree(self, kernel, seed, identity, session.token(), &txn).await?;
-        kernel
-            .coordinate(&txn, crate::txn::TransactionOutcome::Commit, true)
+        let installation = crate::uri::installation_root(crate::Method::Put, &root);
+        let directory = self.clone();
+        let source = Arc::clone(attempt);
+        let resources = self
+            .bootstrap_resource(
+                attempt,
+                &root,
+                installation,
+                move |txn, session, _, _, limit| async move {
+                    seed_tree(&directory, &source, session, &txn, limit).await
+                },
+            )
             .await?;
 
         let mut peers = BTreeSet::new();
         for resource in resources {
-            peers.extend(self.join(kernel, seed, &resource, identity).await?);
+            peers.extend(self.join(attempt, &resource).await?);
         }
+
         Ok(peers)
     }
 
     async fn join(
-        &self,
-        kernel: &crate::Kernel,
-        seed: &str,
+        self: &Arc<Self>,
+        attempt: &Arc<Bootstrap>,
         resource: &pathlink::Link,
-        identity: &crate::replication::Replica,
     ) -> TCResult<BTreeSet<String>> {
-        let (txn, session, entry) = self
-            .bootstrap_resource(kernel, seed, resource, identity)
-            .await?;
-        // Keep native restoration out of the recursive bootstrap polling frame.
-        Box::pin(entry.synchronize(&txn, seed, &session)).await?;
         let replicas = replicas_link(resource.path());
-        let mut learned = seed_replicas(seed, session.token(), &txn, &replicas).await?;
-        learned.push(session.replica().clone());
-        let membership = txn
-            .grant_claim(crate::Claim::new(replicas.clone(), umask::USER_WRITE))
+        let gateway = Arc::clone(&self.gateway);
+        let source = Arc::clone(attempt);
+        let target = replicas.clone();
+        let (peers, known, hash) = self
+            .bootstrap_resource(
+                attempt,
+                resource,
+                None,
+                move |txn, session, entry, mut learned, _| async move {
+                    let attempt = source;
+                    let replicas = target;
+                    // Keep native restoration out of the recursive bootstrap polling frame.
+                    Box::pin(entry.synchronize(&txn, &attempt.seed, &session)).await?;
+
+                    learned.push(session.replica.clone());
+                    let membership = txn
+                        .branch()
+                        .grant_claim(crate::Claim::new(replicas.clone(), umask::USER_WRITE))?;
+
+                    learned.retain(|peer| {
+                        peer.host() != attempt.identity.host()
+                            || peer.actor_id() != attempt.identity.actor_id()
+                    });
+
+                    let peers = learned
+                        .iter()
+                        .map(|peer| peer.endpoint().to_owned())
+                        .collect();
+
+                    with_cluster!(&entry, cluster => cluster
+                    .put_replicas(&membership, || Ok((learned, session.state_hash())))
+                    .await?);
+
+                    {
+                        let _permit = txn.admit_outbound().await?;
+                        gateway
+                            .write(
+                                session.replica.endpoint(),
+                                session.token(),
+                                &txn,
+                                &replicas,
+                                Scalar::from(tc_value::Value::from(
+                                    attempt.identity.endpoint().to_owned(),
+                                )),
+                                Some(attempt.identity.put_state(session.state_hash())),
+                            )
+                            .await?;
+                    }
+
+                    let known = with_cluster!(entry, cluster => cluster.replicas(txn.id()).await?);
+
+                    Ok((peers, known, session.state_hash()))
+                },
+            )
             .await?;
 
-        let mut peers = BTreeSet::new();
-        for replica in learned {
-            if replica.host == identity.host && replica.actor_id == identity.actor_id {
-                continue;
-            }
+        // All peers recognize the joining host. The fresh local owner leads
+        // convergence and signs its own decision, without a participant branch.
+        let (txn, _) = attempt.kernel.bootstrap_txn(attempt).await?;
+        let txn = txn.grant_claim(crate::Claim::new(replicas, umask::USER_WRITE))?;
+        let root = self.clone();
+        let suffix = resource.path()[self.path().len()..].to_vec();
+        attempt
+            .kernel
+            .run_mutation(txn, Arc::clone(attempt), move |work| async move {
+                let entry = root
+                    .lookup_exact(&work, &suffix, || TCError::not_found("bootstrap resource"))
+                    .await?;
 
-            peers.insert(replica.endpoint.clone());
-            kernel
-                .update_bootstrap_membership(&membership, &replicas, &replica, session.state_hash())
-                .await?;
-        }
-
-        {
-            let _permit = txn.admit_outbound().await?;
-            self.gateway
-                .put(
-                    &session.replica().endpoint,
-                    session.token(),
-                    &txn,
-                    &replicas,
-                    Scalar::from(tc_value::Value::from(identity.endpoint.clone())),
-                    replica_put_state(identity, session.state_hash()),
-                )
-                .await?;
-        }
-
-        let known = match entry {
-            DirEntry::Dir(cluster) => cluster.replica_snapshot(txn.id()).await?,
-            DirEntry::Item(cluster) => cluster.replica_snapshot(txn.id()).await?,
-        };
-
-        kernel
-            .coordinate(&txn, crate::txn::TransactionOutcome::Commit, true)
-            .await?;
-
-        // Every peer now recognizes the joining host. A fresh ordinary transaction
-        // can lead membership convergence across its previous and discovered peers.
-        kernel
-            .reconcile_bootstrap_membership(&replicas, &known, session.state_hash())
+                with_cluster!(entry, cluster => cluster.with_txn(&work, |cluster, txn| async move {
+                    cluster.announce_replicas(&txn, known, hash).await
+                }).await)
+            })
             .await?;
 
         Ok(peers)
@@ -239,53 +315,52 @@ impl<T: DirItem> Cluster<Dir<T>> {
 }
 
 async fn seed_tree<T: DirItem>(
-    root: &Cluster<Dir<T>>,
-    kernel: &crate::Kernel,
-    seed: &str,
-    identity: &crate::replication::Replica,
-    root_token: &str,
+    root: &Arc<Cluster<Dir<T>>>,
+    attempt: &Bootstrap,
+    session: BootstrapSession,
     txn: &crate::TxnHandle,
+    definition_limit: usize,
 ) -> TCResult<Vec<pathlink::Link>> {
-    let mut directories = VecDeque::from([(
-        pathlink::Link::from(root.path().clone()),
-        root_token.to_owned(),
-    )]);
+    let Bootstrap { kernel, seed, .. } = attempt;
+    let namespace = pathlink::Link::from(root.path().clone());
+    let mut directories = VecDeque::from([(namespace.clone(), session)]);
 
     let mut resources = Vec::new();
     let mut items = Vec::new();
-    while let Some((directory, token)) = directories.pop_front() {
+    while let Some((directory, session)) = directories.pop_front() {
         resources.push(directory.clone());
-        let state = crate::replication::read_seed_state(
+        let entries = crate::replication::read_seed::<Map<bool>>(
             seed,
-            &token,
+            session.token(),
             txn,
             &directory,
+            (),
             txn.request_body_limit(),
         )
         .await?;
 
-        let tc_state::State::Map(entries) = state else {
-            return Err(TCError::bad_gateway(format!(
-                "seed directory {directory} did not return a membership map"
-            )));
-        };
+        if super::dir::directory_digest(&entries) != session.state_hash {
+            return Err(TCError::conflict(
+                "seed directory differs from its authenticated digest",
+            ));
+        }
 
         match root
             .clone()
             .lookup(txn, &directory.path()[root.path().len()..])
             .await?
         {
-            Resolved::Dir { cluster, unmatched } if unmatched.is_empty() => {
+            ([], DirEntry::Dir(cluster)) => {
                 for (name, is_directory) in cluster.state().entries(txn.id()).await? {
-                    if entries.get(&name).map(state_bool).transpose()? != Some(is_directory) {
+                    if entries.get(&name) != Some(&is_directory) {
                         return Err(TCError::conflict(
                             "seed directory does not contain the local resource tree",
                         ));
                     }
                 }
             }
-            Resolved::Dir { .. } => {}
-            Resolved::Item { .. } => {
+            (_, DirEntry::Dir(_)) => {}
+            (_, DirEntry::Item(_)) => {
                 return Err(TCError::conflict(
                     "seed directory conflicts with a local application",
                 ));
@@ -293,29 +368,30 @@ async fn seed_tree<T: DirItem>(
         }
 
         for (name, is_directory) in entries.into_iter().rev() {
-            let is_directory = state_bool(&is_directory)?;
             let child: pathlink::Link = directory.path().clone().append(name).into();
-            let session = kernel.bootstrap_child(seed, txn, &child, identity).await?;
+            // Existing descendants remain under the namespace decision.
+            let (branch, child_session) = attempt
+                .exchange(
+                    &txn.branch(),
+                    Arc::clone(&session.owner),
+                    seed,
+                    &child,
+                    Some(&session.replica),
+                )
+                .await?;
 
-            // Existing descendants remain under the namespace decision. Stage only
-            // source-listed identities, without claiming them as separate owners.
-            let branch = txn.branch().adopt_claims(session.token()).await?;
             match root
                 .clone()
                 .lookup(txn, &child.path()[root.path().len()..])
                 .await?
             {
-                Resolved::Dir { cluster, unmatched } if unmatched.is_empty() && is_directory => {
-                    cluster.reserve_structure(txn.id())?;
-                    cluster.stage_seed(&branch, session.replica()).await?;
+                ([], entry) if matches!(entry, DirEntry::Dir(_)) == is_directory => {
+                    with_cluster!(entry, cluster => {
+                        cluster.reserve_structure(txn.id())?;
+                        cluster.add_replica(&branch, child_session.replica.clone()).await?;
+                    });
                 }
-                Resolved::Item {
-                    cluster, suffix, ..
-                } if suffix.is_empty() && !is_directory => {
-                    cluster.reserve_structure(txn.id())?;
-                    cluster.stage_seed(&branch, session.replica()).await?;
-                }
-                Resolved::Dir { unmatched, .. } if !unmatched.is_empty() => {}
+                ([_, ..], DirEntry::Dir(_)) => {}
                 _ => {
                     return Err(TCError::conflict(
                         "seed resource conflicts with the local namespace",
@@ -324,17 +400,40 @@ async fn seed_tree<T: DirItem>(
             }
 
             if is_directory {
-                directories.push_back((child, session.token().to_string()));
+                directories.push_back((child, child_session));
             } else {
-                let state = crate::replication::read_seed_state(
+                let state = crate::replication::read_seed::<tc_ir::Scalar>(
                     seed,
-                    session.token(),
+                    child_session.token(),
                     txn,
                     &child,
-                    txn.application_body_limit(),
+                    (),
+                    definition_limit,
                 )
                 .await?;
-                kernel.install_seed_item(txn, child.clone(), state).await?;
+
+                kernel
+                    .install_seed_item(txn, &namespace, child.clone(), state)
+                    .await?;
+
+                let item = root
+                    .clone()
+                    .lookup_item(txn, &child.path()[root.path().len()..])
+                    .await?
+                    .ok_or_else(|| {
+                        TCError::conflict("seed installation did not create the expected identity")
+                    })?;
+
+                if item
+                    .state()
+                    .immutable_digest()
+                    .is_some_and(|hash| hash != child_session.state_hash)
+                {
+                    return Err(TCError::conflict(
+                        "seed definition differs from its authenticated digest",
+                    ));
+                }
+
                 items.push(child);
             }
         }
@@ -344,72 +443,32 @@ async fn seed_tree<T: DirItem>(
     Ok(resources)
 }
 
-fn state_bool(state: &crate::State) -> TCResult<bool> {
-    match state {
-        tc_state::State::Scalar(Scalar::Value(tc_value::Value::Number(
-            number_general::Number::Bool(value),
-        ))) => Ok((*value).into()),
-        _ => Err(TCError::bad_gateway(
-            "seed directory membership marker is not a boolean",
-        )),
-    }
-}
-
 pub(crate) async fn seed_replicas(
     seed: &str,
     token: &str,
     txn: &crate::TxnHandle,
     target: &pathlink::Link,
-) -> TCResult<Vec<crate::replication::Replica>> {
-    let state = crate::replication::read_seed_state(
+) -> TCResult<Vec<Replica>> {
+    let mut replicas = crate::replication::read_seed::<Vec<Replica>>(
         seed,
         token,
         txn,
         target,
-        crate::literal::MAX_DEFINITION_BYTES,
+        (),
+        crate::replication::MAX_PEER_RESPONSE_BYTES,
     )
     .await?;
 
-    let tc_state::State::Tuple(replicas) = state else {
-        return Err(TCError::bad_gateway("seed replicas were not a tuple"));
-    };
-
-    let mut replicas = replicas
-        .into_iter()
-        .map(|replica| {
-            let tc_state::State::Tuple(fields) = replica else {
-                return Err(TCError::bad_gateway("seed replica was not a tuple"));
-            };
-
-            let [endpoint, host, actor_id, algorithm, public_key_b64]: [crate::State; 5] = fields
-                .try_into()
-                .map_err(|_| TCError::bad_gateway("seed replica must have five identity fields"))?;
-
-            let string = |state| match tc_value::Value::opt_cast_from(state) {
-                Some(tc_value::Value::String(value)) => Ok(value),
-                _ => Err(TCError::bad_gateway("seed replica fields must be strings")),
-            };
-
-            Ok(crate::replication::Replica {
-                endpoint: crate::replication::normalize_peer(&string(endpoint)?)?,
-                host: string(host)?,
-                actor_id: string(actor_id)?,
-                algorithm: string(algorithm)?
-                    .parse()
-                    .map_err(|error: rjwt::Error| TCError::bad_gateway(error.to_string()))?,
-                public_key_b64: string(public_key_b64)?,
-            })
-        })
-        .collect::<TCResult<Vec<_>>>()?;
-
-    replicas.sort_unstable_by(|left, right| left.endpoint.cmp(&right.endpoint));
-    if replicas
+    replicas.sort_unstable_by(|left, right| left.endpoint().cmp(right.endpoint()));
+    let mut actors = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    if replicas.iter().any(|peer| {
+        !actors.insert(peer.actor_id()) || !keys.insert(peer.verifying_key().to_bytes())
+    }) || replicas
         .windows(2)
-        .any(|pair| pair[0].endpoint == pair[1].endpoint)
+        .any(|pair| pair[0].endpoint() == pair[1].endpoint())
     {
-        return Err(TCError::bad_gateway(
-            "seed returned a duplicate replica endpoint",
-        ));
+        return Err(TCError::bad_gateway("seed returned a duplicate replica"));
     }
 
     Ok(replicas)

@@ -1,28 +1,31 @@
 #![cfg(all(feature = "http-client", feature = "http-server"))]
 
-use std::net::{SocketAddr, TcpListener};
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::{
+    net::{SocketAddr, TcpListener},
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use hyper::{Body, Client, Request, StatusCode};
 use pathlink::Link;
 use tinychain::{
     Claim, HostLimits, HostStorage, HttpGateway, ProtocolAuthority, Workspace,
-    auth::{Actor, KeyringActorResolver, RjwtActorResolver, RjwtTokenVerifier, Token, wire_claim},
+    auth::{Actor, KeyringActorResolver, Token, wire_claim},
     http::HttpServer,
-    replication::ReplicationIssuer,
 };
 
 #[path = "support/service.rs"]
 mod service_fixture;
+#[path = "support/gateway.rs"]
+mod test_gateway;
 #[path = "support/runtime.rs"]
 mod test_runtime;
 #[path = "support/subprocess.rs"]
 mod test_subprocess;
 
 #[test]
-fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
+fn populated_service_join_replicates_member_writes_and_recovers_both_hosts() {
     let (seed_root, joining_root) = test_runtime::run(|| async {
         use futures::TryStreamExt;
 
@@ -37,13 +40,10 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
         // Let owner cleanup use the rollback grace interval after work expires.
         seed.limits.execution.request_deadline = Duration::from_secs(6);
         let late_rollback = Arc::new(LateRollback::default());
-        seed.replication = Some(late_rollback.clone());
+        seed.gateway = late_rollback.clone();
         let installer = Actor::new("service-installer".into(), rjwt::AlgKind::Falcon512).unwrap();
         let host: Link = "/host".parse().unwrap();
-        let keyring = actor_directory(
-            &host,
-            [seed.actor.clone(), joining.actor.clone(), installer.clone()],
-        );
+        let keyring = actor_directory(&host, [installer.clone()]);
         let (seed_task, seed_shutdown, seed_root, _) =
             start(seed, seed_listener, keyring.clone()).await;
         for table in [false, true] {
@@ -196,7 +196,7 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
 
             assert_success(
                 put(
-                    joining_addr,
+                    seed_addr,
                     format!("{tensor_identity}/assign_{member}").trim_start_matches('/'),
                     &tensor_bearer,
                     "[null,null]",
@@ -243,6 +243,13 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
             }
         }
 
+        assert_eq!(
+            late_rollback
+                .tensor_writes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
         assert_success(
             put(
                 seed_addr,
@@ -275,7 +282,7 @@ fn populated_service_join_replicates_methods_and_recovers_both_hosts() {
         let root = test_runtime::run(move || async move {
             std::fs::remove_dir_all(root.join("workspace/txn")).unwrap();
             let host = open(label, root.clone()).await;
-            let keyring = actor_directory(&"/host".parse().unwrap(), [host.actor.clone()]);
+            let keyring = KeyringActorResolver::default();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let (task, shutdown, _, kernel) = start(host, listener, keyring).await;
@@ -481,36 +488,36 @@ async fn exercise_remote_post(
 
 #[derive(Default)]
 struct LateRollback {
+    tensor_writes: std::sync::atomic::AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     delivered: tokio::sync::Notify,
 }
 
+test_gateway::delegate_rpc!(tinychain, LateRollback, HttpGateway);
+
 #[async_trait::async_trait]
 impl tinychain::replication::ClusterGateway for LateRollback {
-    async fn put(
+    async fn write(
         &self,
         peer: &str,
         token: &str,
         txn: &tinychain::TxnHandle,
         target: &Link,
         key: tc_ir::Scalar,
-        value: tinychain::State,
+        value: Option<tinychain::State>,
     ) -> tc_error::TCResult<()> {
-        HttpGateway::new()
-            .put(peer, token, txn, target, key, value)
-            .await
-    }
+        if matches!(
+            value,
+            Some(tinychain::State::Collection(
+                tc_collection::Collection::Tensor(_)
+            ))
+        ) {
+            self.tensor_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
-    async fn delete(
-        &self,
-        peer: &str,
-        token: &str,
-        txn: &tinychain::TxnHandle,
-        target: &Link,
-        key: tc_ir::Scalar,
-    ) -> tc_error::TCResult<()> {
-        HttpGateway::new()
-            .delete(peer, token, txn, target, key)
+        HttpGateway
+            .write(peer, token, txn, target, key, value)
             .await
     }
 
@@ -530,7 +537,7 @@ impl tinychain::replication::ClusterGateway for LateRollback {
                 .await;
         }
 
-        HttpGateway::new()
+        HttpGateway
             .decide_resource(peer, token, txn, resource, outcome)
             .await?;
 
@@ -599,13 +606,12 @@ async fn assert_tensor_value(address: SocketAddr, member: &str, index: u64, expe
 }
 
 struct PreparedHost {
-    replication: Option<Arc<dyn tinychain::replication::ClusterGateway>>,
+    gateway: Arc<dyn tinychain::gateway::RpcGateway>,
     limits: HostLimits,
     root: std::path::PathBuf,
     roots: tinychain::ApplicationRoots,
     workspace: Workspace,
     protocol: ProtocolAuthority,
-    actor: Actor,
 }
 
 async fn prepare(label: &str) -> PreparedHost {
@@ -635,21 +641,13 @@ async fn open(label: &str, root: std::path::PathBuf) -> PreparedHost {
         .await
         .expect("protocol authority");
 
-    let keyring = KeyringActorResolver::default();
-    ReplicationIssuer::local(&protocol, keyring.clone()).expect("register protocol authority");
-    let actor = keyring
-        .resolve_actor(&host, label)
-        .await
-        .expect("protocol verification actor");
-
     PreparedHost {
-        replication: None,
+        gateway: Arc::new(HttpGateway),
         limits: HostLimits::default(),
         root,
         roots,
         workspace,
         protocol,
-        actor,
     }
 }
 
@@ -780,26 +778,19 @@ async fn start_with_psk(
     std::path::PathBuf,
     tinychain::Kernel,
 ) {
-    let bootstrap = Arc::new(
-        ReplicationIssuer::new(
-            Arc::new(host.protocol.clone()),
-            vec![aes_gcm_siv::Key::<aes_gcm_siv::Aes256GcmSiv>::from(psk)],
-            keyring.clone(),
-        )
-        .expect("replication issuer"),
-    );
-    let gateway = HttpGateway::new();
     let services = tinychain::HostServices {
         application_roots: host.roots,
-        replication: host
-            .replication
-            .unwrap_or_else(|| Arc::new(gateway.clone())),
-        rpc: Arc::new(gateway),
+        gateway: host.gateway,
+        local_origins: vec![
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        ],
         resources: tinychain::HostResources::new(host.limits).unwrap(),
         protocol: host.protocol,
-        verifier: Arc::new(RjwtTokenVerifier::new(Arc::new(keyring.clone()))),
+        auth_policy: None,
         actors: keyring,
-        bootstrap,
+        psk_keys: vec![psk.into()],
         bootstrap_required: false,
     };
 
@@ -820,6 +811,86 @@ async fn start_with_psk(
 }
 
 #[tokio::test]
+async fn an_absolute_local_dependency_reuses_the_admitted_request() {
+    use pathlink::label;
+    use tc_ir::{Map, OpDef, OpRef, Scalar, Subject, TCRef};
+    use tc_value::Value;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut host = prepare("local-origin").await;
+    host.limits.ingress.in_flight_requests = 1;
+    let installer = Actor::new("local-origin-installer".into(), rjwt::AlgKind::Falcon512).unwrap();
+    let auth_host: Link = "/host".parse().unwrap();
+    let keyring = actor_directory(&auth_host, [installer.clone()]);
+    let (server, shutdown, root, _) = start(host, listener, keyring).await;
+
+    let dependency: Link = "/lib/example-devco/dependency/1.0.0".parse().unwrap();
+    let bearer = bearer_for(
+        &installer,
+        auth_host.clone(),
+        Claim::new(dependency.clone(), umask::USER_WRITE),
+    );
+
+    assert_success(
+        put(
+            address,
+            "lib",
+            &bearer,
+            format!(r#"{{"{dependency}":{{"answer":42}}}}"#),
+        )
+        .await,
+    )
+    .await;
+
+    let identity: Link = "/lib/example-devco/caller/1.0.0".parse().unwrap();
+    let target: Link = format!("http://{address}{dependency}/answer")
+        .parse()
+        .unwrap();
+
+    let read = TCRef::Op(OpRef::Get((Subject::Link(target), Value::None.into())));
+    let definition = Scalar::Map(Map::from_iter([(
+        "read".parse().unwrap(),
+        Scalar::Op(OpDef::Get((
+            "key".parse().unwrap(),
+            vec![("result".parse().unwrap(), read.into())],
+        ))),
+    )]));
+
+    let bearer = bearer_for(
+        &installer,
+        auth_host,
+        Claim::new(identity.clone(), umask::USER_WRITE),
+    );
+
+    let body = Body::wrap_stream(
+        tbon::en::encode(std::collections::BTreeMap::from([(
+            identity.to_string(),
+            definition,
+        )]))
+        .unwrap(),
+    );
+
+    assert_success(put_with_type(address, "lib", &bearer, "application/tbon", body).await).await;
+
+    let read = identity.append(label("read"));
+    let response = Client::new()
+        .get(format!("http://{address}{read}").parse().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = destream_json::try_decode((), response.into_body())
+        .await
+        .unwrap();
+
+    assert_eq!(value, Value::from(42_u64));
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn a_library_commit_uses_the_same_routed_path_on_two_real_http_hosts() {
     let primary_listener = TcpListener::bind("127.0.0.1:0").expect("primary listener");
     let replica_listener = TcpListener::bind("127.0.0.1:0").expect("replica listener");
@@ -831,14 +902,7 @@ async fn a_library_commit_uses_the_same_routed_path_on_two_real_http_hosts() {
         Actor::new("two-host-installer".to_string(), rjwt::AlgKind::Falcon512).expect("installer");
 
     let host = Link::from_str("/host").expect("host link");
-    let keyring = actor_directory(
-        &host,
-        [
-            primary.actor.clone(),
-            replica.actor.clone(),
-            installer.clone(),
-        ],
-    );
+    let keyring = actor_directory(&host, [installer.clone()]);
 
     let (replica_task, replica_shutdown, replica_root, _) =
         start(replica, replica_listener, keyring.clone()).await;
@@ -1116,8 +1180,7 @@ async fn partial_replica_delivery_aborts_on_failed_rollback_and_recovers() {
             // A failed delivery is never published. Recover with a fresh owner,
             // rather than waiting for cleanup on the terminated host.
             let primary = open("rollback-primary", root.join("primary")).await;
-            let keyring =
-                actor_directory(&Link::from_str("/host").unwrap(), [primary.actor.clone()]);
+            let keyring = KeyringActorResolver::default();
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -1152,14 +1215,7 @@ async fn partial_replica_delivery_aborts_on_failed_rollback_and_recovers() {
         Actor::new("rollback-installer".to_string(), rjwt::AlgKind::Falcon512).expect("installer");
 
     let host = Link::from_str("/host").expect("host link");
-    let keyring = actor_directory(
-        &host,
-        [
-            primary.actor.clone(),
-            replica.actor.clone(),
-            installer.clone(),
-        ],
-    );
+    let keyring = actor_directory(&host, [installer.clone()]);
 
     let (replica_task, replica_shutdown, _replica_root, _) =
         start(replica, replica_listener, keyring.clone()).await;
@@ -1239,9 +1295,9 @@ async fn a_failed_replica_is_evicted_only_with_a_surviving_strict_majority() {
     let host = Link::from_str("/host").expect("host link");
     // Independent verifiers must learn peer keys through authenticated protocol
     // work; sharing their cache would hide missing bootstrap enrollment.
-    let primary_keys = actor_directory(&host, [primary.actor.clone(), installer.clone()]);
-    let replica_a_keys = actor_directory(&host, [replica_a.actor.clone(), installer.clone()]);
-    let replica_b_keys = actor_directory(&host, [replica_b.actor.clone(), installer.clone()]);
+    let primary_keys = actor_directory(&host, [installer.clone()]);
+    let replica_a_keys = actor_directory(&host, [installer.clone()]);
+    let replica_b_keys = actor_directory(&host, [installer.clone()]);
 
     let (replica_a_task, replica_a_shutdown, replica_a_root, _) =
         start(replica_a, replica_a_listener, replica_a_keys).await;
@@ -1413,20 +1469,70 @@ async fn a_failed_replica_is_evicted_only_with_a_surviving_strict_majority() {
 async fn bootstrap_copies_committed_state_before_admitting_membership() {
     let seed_listener = TcpListener::bind("127.0.0.1:0").expect("seed listener");
     let joining_listener = TcpListener::bind("127.0.0.1:0").expect("joining listener");
-    let seed_addr = seed_listener.local_addr().expect("seed address");
+    let upstream = seed_listener.local_addr().expect("seed address");
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("proxy listener");
+    let seed_addr = proxy.local_addr().expect("proxy address");
     let joining_addr = joining_listener.local_addr().expect("joining address");
     let seed = prepare("populated-seed").await;
-    let joining = prepare("joining-host").await;
+    let mut joining = prepare("joining-host").await;
+    joining.limits.ingress.in_flight_requests = 1;
+    joining.limits.ingress.application_in_flight_bytes = 256;
     let installer =
         Actor::new("bootstrap-installer".to_string(), rjwt::AlgKind::Falcon512).expect("installer");
 
     let host = Link::from_str("/host").expect("host link");
-    let keyring = actor_directory(
-        &host,
-        [seed.actor.clone(), joining.actor.clone(), installer.clone()],
-    );
+    let keyring = actor_directory(&host, [installer.clone()]);
     let (seed_task, seed_shutdown, seed_root, _) =
         start(seed, seed_listener, keyring.clone()).await;
+
+    let altered_path = Arc::new(std::sync::Mutex::new(None::<String>));
+    let alteration = altered_path.clone();
+    let (stop_proxy, proxy_shutdown) = tokio::sync::oneshot::channel();
+    let proxy_task = tokio::spawn(
+        hyper::Server::from_tcp(proxy)
+            .unwrap()
+            .serve(hyper::service::make_service_fn(move |_| {
+                let alteration = alteration.clone();
+                let client = Client::new();
+                async move {
+                    Ok::<_, std::convert::Infallible>(hyper::service::service_fn(
+                        move |mut request: Request<Body>| {
+                            let change = request.method() == hyper::Method::GET
+                                && alteration.lock().unwrap().as_deref()
+                                    == Some(request.uri().path());
+
+                            let uri = format!(
+                                "http://{upstream}{}",
+                                request.uri().path_and_query().unwrap()
+                            );
+
+                            *request.uri_mut() = uri.parse().unwrap();
+                            let client = client.clone();
+                            async move {
+                                let response = client.request(request).await?;
+                                if change && response.status() == StatusCode::OK {
+                                    // A valid empty map changes the listing or Library definition.
+                                    let body = Body::wrap_stream(
+                                        tbon::en::encode(tc_ir::Map::<bool>::new()).unwrap(),
+                                    );
+
+                                    Ok(hyper::Response::builder()
+                                        .header(hyper::header::CONTENT_TYPE, "application/tbon")
+                                        .body(body)
+                                        .unwrap())
+                                } else {
+                                    Ok::<_, hyper::Error>(response)
+                                }
+                            }
+                        },
+                    ))
+                }
+            }))
+            .with_graceful_shutdown(async move {
+                let _ = proxy_shutdown.await;
+            }),
+    );
+
     let identity: pathlink::Link = "/lib/example-devco/nested/bootstrap/1.0.0"
         .parse()
         .expect("identity");
@@ -1446,6 +1552,57 @@ async fn bootstrap_copies_committed_state_before_admitting_membership() {
 
     let (joining_task, joining_shutdown, joining_root, joining_kernel) =
         start(joining, joining_listener, keyring.clone()).await;
+
+    for target in ["/lib".to_string(), identity.to_string()] {
+        *altered_path.lock().unwrap() = Some(target);
+        let error = joining_kernel
+            .bootstrap_seed(
+                &format!("http://{seed_addr}"),
+                format!("http://{joining_addr}"),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::Conflict, "{error}");
+
+        let response = Client::new()
+            .get(format!("http://{joining_addr}{identity}").parse().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    *altered_path.lock().unwrap() = None;
+
+    let oversized: Link = "/lib/example-devco/oversized/1.0.0".parse().unwrap();
+    let oversized_bearer = bearer_for(
+        &installer,
+        host.clone(),
+        Claim::new(oversized.clone(), umask::USER_WRITE),
+    );
+
+    let large = "x".repeat(512);
+    let response = put(
+        seed_addr,
+        "lib",
+        &oversized_bearer,
+        format!(r#"{{"{oversized}":{{"large":"{large}"}}}}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let error = joining_kernel
+        .bootstrap_seed(
+            &format!("http://{seed_addr}"),
+            format!("http://{joining_addr}"),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::PayloadTooLarge);
+    assert_success(delete(seed_addr, &oversized, &oversized_bearer).await).await;
 
     joining_kernel
         .bootstrap_seed(
@@ -1498,7 +1655,9 @@ async fn bootstrap_copies_committed_state_before_admitting_membership() {
     joining_shutdown.send(()).expect("stop joining host");
     joining_task.await.expect("drain joining host");
     drop(joining_kernel);
-    let joining = open("joining-host", joining_root).await;
+    let mut joining = open("joining-host", joining_root).await;
+    joining.limits.ingress.in_flight_requests = 1;
+    joining.limits.ingress.application_in_flight_bytes = 256;
     let joining_listener = TcpListener::bind(joining_addr).expect("reopened joining listener");
     let (joining_task, joining_shutdown, joining_root, joining_kernel) =
         start(joining, joining_listener, keyring).await;
@@ -1538,6 +1697,8 @@ async fn bootstrap_copies_committed_state_before_admitting_membership() {
         .expect("seed response after joined deletion");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
+    stop_proxy.send(()).unwrap();
+    proxy_task.await.unwrap().unwrap();
     let _ = seed_shutdown.send(());
     let _ = joining_shutdown.send(());
     let _ = seed_task.await;
@@ -1574,8 +1735,7 @@ async fn bootstrap_rejects_a_seed_with_an_unknown_psk() {
     let joining_addr = joining_listener.local_addr().expect("joining address");
     let seed = prepare("psk-seed").await;
     let joining = prepare("wrong-psk-host").await;
-    let host = Link::from_str("/host").expect("host link");
-    let keyring = actor_directory(&host, [seed.actor.clone(), joining.actor.clone()]);
+    let keyring = KeyringActorResolver::default();
     let (seed_task, seed_shutdown, seed_root, _) =
         start_with_psk(seed, seed_listener, keyring.clone(), [7; 32]).await;
     let (joining_task, joining_shutdown, joining_root, joining_kernel) =

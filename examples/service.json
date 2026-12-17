@@ -14,12 +14,12 @@
     },
     "insert": {
       "/state/scalar/op/put": ["key", "value", [
-        ["result", {"$self/data/insert": [{"$key": []}, {"$value": []}]}]
+        ["result", {"$self/data": [{"$key": []}, {"$value": []}]}]
       ]]
     },
     "append": {
       "/state/scalar/op/post": [
-        ["result", {"$self/data/insert": [{"$key": []}, {"$value": []}]}]
+        ["result", {"$self/data": [{"$key": []}, {"$value": []}]}]
       ]
     }
   }

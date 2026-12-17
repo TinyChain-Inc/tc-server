@@ -2,6 +2,9 @@
 #![warn(unreachable_pub)]
 
 #[cfg(test)]
+#[path = "../tests/support/gateway.rs"]
+mod test_gateway;
+#[cfg(test)]
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 #[cfg(test)]
@@ -38,22 +41,23 @@ pub mod workspace;
 pub use tc_ir::{Handler, Route, Transaction};
 pub use tc_value::Value;
 
-pub use self::auth::Claim;
-pub use self::gateway::LocalRpcGateway;
 #[cfg(feature = "http-server")]
 pub use self::http::HttpServer;
 #[cfg(feature = "http-client")]
 pub use self::http_client::HttpGateway;
-pub use self::kernel::{
-    BodyContract, BoundRequest, BoundResponse, HostServices, Kernel, KernelOptions, Method,
+#[cfg(test)]
+pub(crate) use self::kernel::{BoundRequest, BoundResponse};
+pub use self::{
+    auth::Claim,
+    gateway::LocalGateway,
+    kernel::{HostServices, Kernel, KernelOptions, Method},
+    literal::{Definition, wasm_installation},
+    resources::{
+        Deadline, ExecutionLimits, HostLimits, HostResources, IngressLimits, StorageLimits,
+    },
+    storage::{ApplicationRoots, HostStorage},
+    txn::{ProtocolAuthority, TransactionOutcome, TxnHandle},
+    workspace::Workspace,
 };
-pub use self::literal::Definition;
-pub(crate) use self::literal::wasm_installation;
-pub use self::resources::{
-    Deadline, ExecutionLimits, HostLimits, HostResources, IngressLimits, StorageLimits,
-};
-pub use self::storage::{ApplicationRoots, HostStorage};
-pub use self::txn::{ProtocolAuthority, TransactionOutcome, TxnHandle};
-pub use self::workspace::Workspace;
 
 pub type State = tc_state::State<TxnHandle>;

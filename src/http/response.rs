@@ -1,14 +1,11 @@
+use std::io;
+
+use bytes::Bytes;
+use futures::Stream;
 use hyper::StatusCode;
 use tc_error::{ErrorKind, TCError};
 
-use super::{Body, ContentType, Format, Response};
-
-pub(crate) fn no_content() -> Response {
-    hyper::Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .expect("no content response")
-}
+use super::{Body, ContentType, Format, Response, header};
 
 pub(super) fn tc_error_response(err: TCError, format: Format) -> Response {
     let status = match err.code() {
@@ -27,28 +24,50 @@ pub(super) fn tc_error_response(err: TCError, format: Format) -> Response {
         ErrorKind::NotImplemented => StatusCode::NOT_IMPLEMENTED,
     };
 
-    let mut response = hyper::Response::builder()
-        .status(status)
-        .header(hyper::header::CONTENT_TYPE, ContentType::State(format));
-
-    if let Some(retry_after_ms) = err
+    let retry_after = err
         .pressure()
-        .and_then(|pressure| pressure.retry_after_ms())
-    {
+        .and_then(|pressure| pressure.retry_after_ms());
+
+    let mut response = stream_response(format.encode(err), format);
+    *response.status_mut() = status;
+    if let Some(retry_after_ms) = retry_after {
         let seconds = retry_after_ms.div_ceil(1000).max(1);
-        response = response.header(hyper::header::RETRY_AFTER, seconds.to_string());
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds.into());
     }
 
-    response.body(format.body(err)).expect("tc error response")
+    response
 }
 
 /// Project ordinary values; completed requests have no response body.
 pub(crate) async fn request_response(
-    response: Option<crate::BoundResponse>,
+    response: Option<crate::kernel::BoundResponse>,
     format: Format,
 ) -> tc_error::TCResult<Response> {
-    match response {
-        Some(response) => super::native_state_response(response, format).await,
-        None => Ok(no_content()),
-    }
+    let Some(response) = response else {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        return Ok(response);
+    };
+
+    let stream = response.encode(|view| format.encode(view)).await?;
+
+    Ok(stream_response(stream, format))
 }
+
+pub(super) fn stream_response(
+    stream: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+    format: Format,
+) -> Response {
+    let mut response = Response::new(Body::wrap_stream(stream));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, ContentType::State(format).into());
+
+    response
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/http_body.rs"]
+mod tests;

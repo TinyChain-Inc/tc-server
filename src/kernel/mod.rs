@@ -6,10 +6,11 @@ mod response;
 
 pub use tc_ir::Method;
 
+#[cfg(all(test, feature = "http-client"))]
+pub(crate) use kernel::tests::open_at_with_gateway;
 pub use kernel::{HostServices, Kernel, KernelOptions};
 pub(crate) use kernel::{KernelInner, invoke_handler};
-pub(crate) use request::ResponsePermit;
-pub use request::{BodyContract, BoundRequest};
-#[cfg(feature = "http-server")]
-pub(crate) use response::guarded_stream;
-pub use response::{BoundResponse, ResponseNode};
+#[cfg(test)]
+pub(crate) use request::BoundRequest;
+pub(crate) use response::{BoundResponse, ResponsePermit};
+pub use response::{NativeResponse, ResponseDeadline, ResponseNode};

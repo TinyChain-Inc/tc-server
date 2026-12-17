@@ -7,6 +7,21 @@ fn bearer_header_has_one_transport_neutral_parser() {
     );
     assert_eq!(tinychain::auth::bearer_token("Basic token"), None);
     assert_eq!(tinychain::auth::bearer_token("Bearer   "), None);
+
+    #[cfg(any(feature = "http-client", feature = "http-server"))]
+    {
+        use hyper::header::{AUTHORIZATION, HeaderMap};
+        use tinychain::http::parse_bearer_token;
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_bearer_token(&headers).unwrap(), None);
+        headers.insert(AUTHORIZATION, "Basic token".parse().unwrap());
+        assert!(parse_bearer_token(&headers).is_err());
+        headers.insert(AUTHORIZATION, "Bearer token".parse().unwrap());
+        assert_eq!(parse_bearer_token(&headers).unwrap(), Some("token"));
+        headers.append(AUTHORIZATION, "Bearer other".parse().unwrap());
+        assert!(parse_bearer_token(&headers).is_err());
+    }
 }
 
 #[test]

@@ -1,9 +1,97 @@
 use tc_ir::Public;
 
-use crate::BoundRequest;
 use super::*;
+use crate::BoundRequest;
+
+impl Kernel {
+    /// Admit and bind a request before application body decoding.
+    ///
+    /// Verifies supplied credentials and establishes the transaction context.
+    /// Resource-specific authorization remains enforced during concrete routing.
+    pub(crate) async fn begin_request(
+        &self,
+        method: Method,
+        raw_path: &str,
+        bearer: Option<String>,
+    ) -> TCResult<Box<BoundRequest>> {
+        self.begin_request_at(self.deadline(), method, raw_path, bearer)
+            .await
+    }
+}
+
+impl BoundRequest {
+    pub(crate) async fn execute_state(
+        self,
+        body: Option<crate::State>,
+    ) -> TCResult<Option<crate::BoundResponse>> {
+        self.execute(
+            async move |_| Ok(body.map(|state| (state, None))),
+            async |state, _, _, _| Ok(state),
+        )
+        .await?
+    }
+}
 
 const SERVICE_ROOT: pathlink::PathLabel = pathlink::path_label(&["service"]);
+
+#[tokio::test]
+async fn native_collection_input_stops_at_the_request_deadline() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::Poll,
+    };
+
+    use futures::stream;
+    use tc_collection::{BTreeColumnSchema, BTreeType, Collection};
+    use tc_error::ErrorKind;
+    use tc_value::{NumberType, ValueType};
+
+    let kernel = crate::txn::test_kernel("native-collection-deadline").await;
+    let deadline = crate::Deadline::after(std::time::Duration::from_millis(500));
+    let class = BTreeType.into();
+    let schema = Value::Tuple(vec![
+        BTreeColumnSchema {
+            name: "id".into(),
+            dtype: ValueType::Number(NumberType::Number),
+        }
+        .into(),
+    ]);
+
+    let polled = AtomicBool::new(false);
+    let owned = Arc::new(());
+    let retained = Arc::downgrade(&owned);
+    let rows = stream::poll_fn({
+        let polled = &polled;
+        move |_| {
+            let _ = &owned;
+            polled.store(true, Ordering::Relaxed);
+            Poll::Pending
+        }
+    });
+
+    let error = kernel
+        .request(
+            deadline,
+            Method::Get,
+            "/state",
+            None,
+            async move |_| Ok(Some((rows, None))),
+            async move |rows, txn, _, _| {
+                Collection::from_rows(txn, class, schema, rows)
+                    .await
+                    .map(crate::State::from)
+            },
+        )
+        .await
+        .err()
+        .expect("construction must honor its request deadline");
+
+    assert_eq!(error.code(), ErrorKind::Unavailable);
+
+    assert!(polled.load(Ordering::Relaxed));
+    assert!(retained.upgrade().is_none());
+    kernel.shutdown().await;
+}
 
 #[tokio::test]
 async fn projection_admission_shares_request_capacity_and_drains() {
@@ -13,18 +101,26 @@ async fn projection_admission_shares_request_capacity_and_drains() {
     let kernel =
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
+    let class = tc_state::ClassDef::new(
+        "/class/example/point/1.0.0".parse().unwrap(),
+        tc_ir::SCALAR_TUPLE.into(),
+        tc_ir::Map::new(),
+    );
+
+    let identity = class.identity().clone();
     let response = kernel
-        .begin_request(Method::Get, "/state", true, None)
+        .begin_request(Method::Get, "/state", None)
         .await
         .unwrap()
-        .into_response(crate::State::from(Value::from(7_u64)));
+        .into_response(crate::State::from(tc_state::Object::Class(class)))
+        .into_native();
 
-    let read = || response.project::<_, ()>(|node| Ok(node.scalar().unwrap().clone()));
+    let read = || response.project::<_, ()>(|node| Ok(node.class().unwrap().identity().clone()));
     let first = read().await.unwrap().unwrap();
-    assert_eq!(first, Scalar::from(7_u64));
+    assert_eq!(first, identity);
 
     let holder = kernel
-        .begin_request(Method::Get, "/state", true, None)
+        .begin_request(Method::Get, "/state", None)
         .await
         .unwrap();
 
@@ -40,6 +136,8 @@ async fn projection_admission_shares_request_capacity_and_drains() {
     assert_eq!(repeated.await.unwrap().unwrap(), first);
 
     let projection = kernel.admit_projection(kernel.deadline()).await.unwrap();
+    let mut abandoned = std::pin::pin!(read());
+    assert!(futures::poll!(&mut abandoned).is_pending());
     let shutdown = kernel.shutdown();
     tokio::pin!(shutdown);
     assert!(futures::poll!(&mut shutdown).is_pending());
@@ -50,66 +148,69 @@ async fn projection_admission_shares_request_capacity_and_drains() {
 
     drop(projection);
     kernel.deadline().wait(shutdown).await.unwrap();
+    assert_eq!(
+        abandoned.await.unwrap_err().code(),
+        tc_error::ErrorKind::Unavailable
+    );
 }
 
 #[tokio::test]
-async fn wasm_source_waits_for_admission_and_releases_it_on_failure() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let name = "wasm-source-admission";
+async fn installation_requires_admission_and_honors_the_deadline() {
+    let name = "installation-admission";
     let mut limits = crate::HostLimits::default();
     limits.ingress.application_body_bytes = 4;
     limits.ingress.application_in_flight_bytes = 4;
     let kernel =
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
-    let read = AtomicBool::new(false);
-    let source = async {
-        read.store(true, Ordering::Relaxed);
-        Ok(Arc::<[u8]>::from([1, 2, 3]))
-    };
-
     let request = kernel
-        .begin_request(Method::Put, "/lib", false, None)
+        .begin_request(Method::Put, "/lib", None)
         .await
         .unwrap();
 
-    let error = request.execute_wasm(5, source).await.unwrap_err();
-    assert_eq!(error.code(), tc_error::ErrorKind::PayloadTooLarge);
-    assert!(!read.load(Ordering::Relaxed));
+    {
+        let mut upload = std::pin::pin!(request.execute(
+            async |_| Ok(Some(((), Some(4)))),
+            async |_, _, limit, _| {
+                assert_eq!(limit, 4);
+                std::future::pending::<TCResult<crate::State>>().await
+            }
+        ));
 
-    let resources = kernel.txn_server.resources();
-    let capacity = resources
-        .admit_application_bytes(4, kernel.deadline())
-        .await
-        .unwrap();
-
-    let request = kernel
-        .begin_request(Method::Put, "/lib", false, None)
-        .await
-        .unwrap();
-
-    let upload = request.execute_wasm(4, async {
-        read.store(true, Ordering::Relaxed);
-        Ok(Arc::<[u8]>::from([1, 2, 3]))
-    });
-
-    tokio::pin!(upload);
-    assert!(futures::poll!(&mut upload).is_pending());
-    assert!(!read.load(Ordering::Relaxed));
-    drop(capacity);
-    assert_eq!(
-        upload.await.unwrap_err().code(),
-        tc_error::ErrorKind::BadRequest
-    );
-
-    assert!(read.load(Ordering::Relaxed));
-    drop(
-        resources
-            .admit_application_bytes(4, kernel.deadline())
+        assert!(futures::poll!(&mut upload).is_pending());
+        let deadline = crate::Deadline::after(std::time::Duration::from_millis(50));
+        let waiting = kernel
+            .begin_request_at(deadline, Method::Put, "/lib", None)
             .await
-            .unwrap(),
-    );
+            .unwrap();
+
+        let error = waiting
+            .execute(
+                async |_| Ok(Some(((), None))),
+                async |_, _, _, _| -> TCResult<crate::State> {
+                    panic!("capacity must be acquired before reading")
+                },
+            )
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::Unavailable);
+    }
+
+    let next = kernel
+        .begin_request(Method::Put, "/lib", None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        next.execute(
+            async |_| Ok(Some(((), Some(4)))),
+            async |_, _, _, _| Err(())
+        )
+        .await,
+        Ok(Err(()))
+    ));
 
     kernel.shutdown().await;
 }
@@ -125,15 +226,15 @@ impl Kernel {
         &self.txn_server
     }
 
-    pub(crate) fn test_libraries(&self) -> Root<crate::library::Library> {
+    pub(crate) fn test_libraries(&self) -> Arc<Root<crate::library::Library>> {
         self.inner.libraries.clone()
     }
 
-    pub(crate) fn test_classes(&self) -> Root<crate::class::Class> {
+    pub(crate) fn test_classes(&self) -> Arc<Root<crate::class::Class>> {
         self.inner.classes.clone()
     }
 
-    pub(crate) fn test_services(&self) -> Root<crate::service::Service> {
+    pub(crate) fn test_services(&self) -> Arc<Root<crate::service::Service>> {
         self.inner.services.clone()
     }
 
@@ -144,17 +245,24 @@ impl Kernel {
     ) -> TCResult<crate::TxnHandle> {
         if let Some(id) = txn_id {
             self.txn_server
-                .bind_existing(id, context, std::sync::Arc::clone(&self.inner))
+                .bind_existing(
+                    id,
+                    context.cloned(),
+                    std::sync::Arc::clone(&self.inner),
+                    self.deadline(),
+                    async |_| Ok(()),
+                )
+                .await
+                .map(|(txn, ())| txn)
         } else {
             self.txn_server
                 .bind_new(
                     context.cloned(),
                     std::sync::Arc::clone(&self.inner),
                     self.deadline(),
-                    (),
+                    &Arc::new(()),
                 )
                 .await
-                .map(|(txn, ())| txn)
         }
     }
 
@@ -167,7 +275,7 @@ impl Kernel {
 
     pub(crate) fn test_seed_txn(&self, id: TxnId) -> TCResult<crate::TxnHandle> {
         self.txn_server
-            .bind_seed(id, std::sync::Arc::clone(&self.inner))
+            .bind_seed(id, std::sync::Arc::clone(&self.inner), self.deadline())
     }
 
     pub(crate) fn test_recovery_txn(&self, id: TxnId) -> TCResult<crate::TxnHandle> {
@@ -182,12 +290,7 @@ async fn stage_service(
     identity: pathlink::Link,
     definition: tc_ir::Scalar,
 ) -> BoundRequest {
-    let permit = kernel
-        .txn_server
-        .resources()
-        .admit_request(kernel.deadline())
-        .await
-        .expect("request admission");
+    let permit = kernel.admit_projection(kernel.deadline()).await.unwrap();
 
     let request = BoundRequest::new(
         kernel.clone(),
@@ -195,7 +298,6 @@ async fn stage_service(
         KernelTarget::Application(SERVICE_ROOT.into()),
         txn.clone(),
         permit,
-        kernel.drain.admit().unwrap(),
     );
 
     // These native lifecycle fixtures deliberately retain undecided work.
@@ -223,10 +325,7 @@ async fn execute(
     txn: crate::TxnHandle,
 ) -> tc_error::TCResult<crate::State> {
     let target = KernelTarget::Application(path.parse().expect("application target"));
-    kernel
-        .execute(&target, txn, method, body)
-        .await?
-        .ok_or_else(|| tc_error::TCError::internal("ordinary request returned no response"))
+    kernel.execute(&target, txn, method, body).await
 }
 
 async fn bind(kernel: &Kernel) -> crate::TxnHandle {
@@ -240,11 +339,8 @@ async fn service_txn(kernel: &Kernel, identity: &pathlink::Link) -> crate::TxnHa
     )])
 }
 
-async fn complete(kernel: &Kernel, txn: crate::TxnHandle, outcome: crate::txn::TransactionOutcome) {
-    kernel
-        .coordinate(&txn, outcome, false)
-        .await
-        .expect("complete transaction");
+async fn complete(txn: crate::TxnHandle, outcome: crate::txn::TransactionOutcome) {
+    txn.coordinate(outcome).await.expect("complete transaction");
 }
 
 #[path = "service.rs"]
@@ -258,15 +354,23 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
     crate::test_runtime::run(|| async {
         use futures::FutureExt;
 
-        use crate::cluster::AsyncHash;
+        use crate::cluster::Resource;
 
         let source = setup_with_ttl("snapshot-source", std::time::Duration::from_secs(60)).await;
-        let target = setup_with_ttl("snapshot-target", std::time::Duration::from_secs(60)).await;
+        let target = open_at_with_gateway(
+            crate::txn::test_path("snapshot-target"),
+            std::time::Duration::from_secs(60),
+            false,
+            Arc::new(crate::HttpGateway),
+        )
+        .await
+        .unwrap();
+
         let identity: pathlink::Link = "/service/test/native/1.0.0".parse().unwrap();
         for kernel in [&source, &target] {
             let txn = service_txn(kernel, &identity).await;
             stage_service(kernel, &txn, identity.clone(), executable_service(true)).await;
-            complete(kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+            complete(txn, crate::txn::TransactionOutcome::Commit).await;
         }
 
         let body = |n: tc_value::Value| {
@@ -285,7 +389,8 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
         )
         .await
         .unwrap();
-        complete(&source, write, crate::txn::TransactionOutcome::Commit).await;
+
+        complete(write, crate::txn::TransactionOutcome::Commit).await;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
@@ -297,53 +402,60 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
             .await
             .unwrap();
         });
-        let replica = target
-            .inner
-            .bootstrap
-            .self_identity("http://127.0.0.1:12345".into())
-            .unwrap();
 
-        let (txn, session, entry) = target
-            .inner
-            .services
-            .bootstrap_resource(&target, &endpoint, &identity, &replica)
+        let attempt = target
+            .admit_bootstrap(&endpoint, "http://127.0.0.1:12345".into())
             .await
             .unwrap();
 
-        let source_identity = source
-            .inner
-            .bootstrap
-            .self_identity(endpoint.clone())
-            .unwrap();
-
-        let mismatched =
-            crate::cluster::BootstrapSession::new(session.token().into(), source_identity, [0; 32]);
-
-        let error = entry
-            .synchronize(&txn, &endpoint, &mismatched)
+        let services = &target.inner.services;
+        let seed = endpoint.clone();
+        let error = services
+            .bootstrap_resource(
+                &attempt,
+                &identity,
+                None,
+                move |txn, session, entry, _, _| async move {
+                    let mismatched = session.with_hash([0; 32]);
+                    entry.synchronize(&txn, &seed, &mismatched).await
+                },
+            )
             .await
             .unwrap_err();
 
         assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
-        target.inner.services.rollback(&txn.id()).await.unwrap();
 
-        // Cancellation while the network snapshot is pending selects no decision.
-        let (txn, session, entry) = target
-            .inner
-            .services
-            .bootstrap_resource(&target, &endpoint, &identity, &replica)
+        // Cancellation of a pending snapshot retains admission through rollback.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_endpoint = format!("http://{}", stalled.local_addr().unwrap());
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        {
+            let pending = services.bootstrap_resource(
+                &attempt,
+                &identity,
+                None,
+                move |txn, session, entry, _, _| async move {
+                    let pending = entry.synchronize(&txn, &stalled_endpoint, &session);
+                    futures::pin_mut!(pending);
+
+                    assert!(pending.as_mut().now_or_never().is_none());
+                    started.send(()).unwrap();
+                    pending.await
+                },
+            );
+
+            tokio::select! {
+                result = pending => panic!("unexpected synchronization result: {result:?}"),
+                result = waiting => result.unwrap(),
+            }
+        }
+
+        drop(attempt);
+        let attempt = target
+            .admit_bootstrap(&endpoint, "http://127.0.0.1:12345".into())
             .await
             .unwrap();
 
-        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let stalled_endpoint = format!("http://{}", stalled.local_addr().unwrap());
-        {
-            let pending = entry.synchronize(&txn, &stalled_endpoint, &session);
-            futures::pin_mut!(pending);
-            assert!(pending.as_mut().now_or_never().is_none());
-        }
-
-        target.inner.services.rollback(&txn.id()).await.unwrap();
         let read = bind(&target).await;
         let local = target
             .inner
@@ -354,46 +466,53 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
             .unwrap()
             .pop()
             .unwrap();
-        let initial_hash = local.hash(&read).await.unwrap();
 
-        let (txn, session, entry) = target
-            .inner
-            .services
-            .bootstrap_resource(&target, &endpoint, &identity, &replica)
+        let initial_hash = local.state().hash(&read).await.unwrap();
+
+        let local_target = target.clone();
+        let item = identity.clone();
+        let error = services
+            .bootstrap_resource(&attempt, &identity, None, move |txn, session, entry, _, _| async move {
+                let target = local_target;
+                let identity = item;
+                let write = service_txn(&source, &identity).await;
+                // A later transaction may change the source, but the older snapshot and
+                // hash still describe the same source transaction.
+                execute(
+                    &source,
+                    Method::Put,
+                    &format!("{identity}/insert"),
+                    Some(body(2_u64.into())),
+                    write.clone(),
+                )
+                .await
+                .unwrap();
+
+                complete(write, crate::txn::TransactionOutcome::Commit).await;
+                entry.synchronize(&txn, &endpoint, &session).await.unwrap();
+                assert_ne!(local.state().hash(&txn).await.unwrap(), initial_hash);
+
+                assert_eq!(local.state().hash(&txn).await.unwrap(), session.state_hash());
+                let value = execute(
+                    &target,
+                    Method::Get,
+                    &format!("{identity}/count"),
+                    None,
+                    txn.clone(),
+                )
+                .await
+                .unwrap();
+
+                assert!(
+                    matches!(&value, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
+                );
+
+                Err::<(), _>(TCError::conflict("interrupt after restore"))
+            })
             .await
-            .unwrap();
+            .unwrap_err();
 
-        let write = service_txn(&source, &identity).await;
-        // A later transaction may change the source, but the older snapshot and
-        // hash still describe the same source transaction.
-        execute(
-            &source,
-            Method::Put,
-            &format!("{identity}/insert"),
-            Some(body(2_u64.into())),
-            write.clone(),
-        )
-        .await
-        .unwrap();
-        complete(&source, write, crate::txn::TransactionOutcome::Commit).await;
-        entry.synchronize(&txn, &endpoint, &session).await.unwrap();
-        assert_ne!(local.hash(&txn).await.unwrap(), initial_hash);
-        assert_eq!(local.hash(&txn).await.unwrap(), session.state_hash());
-        let value = execute(
-            &target,
-            Method::Get,
-            &format!("{identity}/count"),
-            None,
-            txn.clone(),
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            matches!(&value, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
-        );
-
-        target.inner.services.rollback(&txn.id()).await.unwrap();
+        assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
         let response = execute(
             &target,
             Method::Get,
@@ -408,6 +527,23 @@ fn service_snapshot_is_transaction_bound_and_failed_sync_publishes_no_membership
         let _ = shutdown.send(());
         task.await.unwrap();
     });
+}
+
+async fn read_history(path: std::path::PathBuf) -> std::sync::Arc<Vec<tc_chain::MutationRecord>> {
+    use freqfs::FileLoad;
+
+    let file = tokio::fs::File::open(&path).await.unwrap();
+    let metadata = file.metadata().await.unwrap();
+    // Chain verifies the checksum and the transaction ID in the filename.
+    let tc_chain::ChainFile::Transaction { records, .. } =
+        tc_chain::ChainFile::load(&path, file, metadata)
+            .await
+            .unwrap()
+    else {
+        panic!("expected transaction history")
+    };
+
+    records
 }
 
 #[test]
@@ -425,7 +561,7 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             let identity: pathlink::Link = "/service/test/native/1.0.0".parse().unwrap();
             let txn = service_txn(&kernel, &identity).await;
             stage_service(&kernel, &txn, identity.clone(), executable_service(table)).await;
-            complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+            complete(txn, crate::txn::TransactionOutcome::Commit).await;
             let key = |n| {
                 if table {
                     tc_value::Value::Tuple(vec![tc_value::Value::from(n)])
@@ -443,12 +579,13 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             execute(
                 &kernel,
                 Method::Put,
-                &format!("{identity}/data/insert"),
+                &format!("{identity}/data"),
                 Some(body(1_u64)),
                 txn.clone(),
             )
             .await
             .unwrap();
+
             let pending = execute(
                 &kernel,
                 Method::Get,
@@ -463,7 +600,7 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
                 matches!(&pending, crate::State::Scalar(tc_ir::Scalar::Value(tc_value::Value::Number(n))) if n.to_string() == "1")
             );
 
-            complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+            complete(txn, crate::txn::TransactionOutcome::Commit).await;
 
             for (method, suffix, value) in [
                 (Method::Put, "insert", body(2)),
@@ -493,7 +630,8 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
                 )
                 .await
                 .unwrap();
-                complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+
+                complete(txn, crate::txn::TransactionOutcome::Commit).await;
             }
 
             let requests: Vec<_> =
@@ -505,10 +643,10 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
 
             assert_eq!(requests.len(), 3);
             for entry in requests {
-                let bytes = std::fs::read(entry.path()).unwrap();
-                let wal: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
-                assert_eq!(wal[0], "transaction");
-                assert_eq!(wal[2].as_array().unwrap().len(), 1);
+                let records = read_history(entry.path()).await;
+                assert!(
+                    matches!(records.as_slice(), [tc_chain::MutationRecord::Put(path, _, _)] if path.is_empty())
+                );
             }
 
             let txn = service_txn(&kernel, &identity).await;
@@ -521,12 +659,8 @@ fn executable_services_keep_direct_and_composed_writes_in_the_chain() {
             )
             .await
             .unwrap();
-            complete(
-                &kernel,
-                txn.clone(),
-                crate::txn::TransactionOutcome::Rollback,
-            )
-            .await;
+
+            complete(txn.clone(), crate::txn::TransactionOutcome::Rollback).await;
             kernel.test_services().finalize(&txn.id()).await.unwrap();
             let read = bind(&kernel).await;
             let count = execute(
@@ -569,7 +703,6 @@ fn failing_mutations() -> tc_ir::Scalar {
     use tc_value::Value;
 
     const DATA: PathLabel = path_label(&["data"]);
-    const INSERT: PathLabel = path_label(&["data", "insert"]);
 
     let Scalar::Map(mut members) = executable_service(false) else {
         unreachable!("Service definition is a map")
@@ -579,7 +712,7 @@ fn failing_mutations() -> tc_ir::Scalar {
     let parameter = |name: &str| Scalar::from(TCRef::Id(IdRef::new(name.parse().unwrap())));
     let insert = |key| {
         Scalar::from(TCRef::Op(OpRef::Put((
-            subject(INSERT.into()),
+            subject(DATA.into()),
             key,
             parameter("value"),
         ))))
@@ -625,7 +758,7 @@ fn failing_mutations() -> tc_ir::Scalar {
                 "result".parse().unwrap(),
                 TCRef::After(Box::new(After::new(
                     delete(parameter("key")),
-                    delete(Value::from(false).into()),
+                    delete(Value::from("not a number").into()),
                 )))
                 .into(),
             )],
@@ -642,26 +775,16 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
 
         const IDENTITY: PathLabel = path_label(&["service", "test", "failed-write", "1.0.0"]);
 
-        for (method, member, expected, initial_count) in [
-            (
-                Method::Put,
-                "fail_put",
-                "BTree insert expects a null key",
-                0,
-            ),
-            (Method::Delete, "fail_delete", "expected BTree row tuple", 1),
-            (
-                Method::Post,
-                "fail_post",
-                "BTree insert expects a null key",
-                0,
-            ),
+        for (method, member, initial_count) in [
+            (Method::Put, "fail_put", 0),
+            (Method::Delete, "fail_delete", 1),
+            (Method::Post, "fail_post", 0),
         ] {
             let kernel = setup_with_ttl(member, std::time::Duration::from_secs(60)).await;
             let identity = pathlink::Link::from(IDENTITY);
             let install = service_txn(&kernel, &identity).await;
             stage_service(&kernel, &install, identity.clone(), failing_mutations()).await;
-            complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+            complete(install, crate::txn::TransactionOutcome::Commit).await;
 
             let row = tc_value::Value::Tuple(vec![7_u64.into()]);
             let insertion =
@@ -680,16 +803,11 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
                 .await
                 .unwrap();
 
-                complete(&kernel, seed, crate::txn::TransactionOutcome::Commit).await;
+                complete(seed, crate::txn::TransactionOutcome::Commit).await;
             }
 
             let txn = service_txn(&kernel, &identity).await;
-            let permit = kernel
-                .txn_server
-                .resources()
-                .admit_request(txn.deadline())
-                .await
-                .unwrap();
+            let permit = kernel.admit_projection(txn.deadline()).await.unwrap();
 
             let request = BoundRequest::new(
                 kernel.clone(),
@@ -703,7 +821,6 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
                 ),
                 txn.clone(),
                 permit,
-                kernel.drain.admit().unwrap(),
             );
 
             let body = match method {
@@ -718,13 +835,13 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
             };
 
             let error = request
-                .execute_bound(Some(body))
+                .execute_state(Some(body))
                 .await
                 .map(|_| ())
                 .expect_err("malformed mutation");
 
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
-            assert!(error.message().contains(expected), "{error:?}");
+
             assert!(
                 txn.is_locked(),
                 "returned write errors must select rollback"
@@ -752,10 +869,10 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
                     if number.to_string() == initial_count.to_string()
             ));
 
-            complete(&kernel, read, crate::txn::TransactionOutcome::Rollback).await;
+            complete(read, crate::txn::TransactionOutcome::Rollback).await;
 
-            let error = kernel
-                .coordinate(&txn, crate::txn::TransactionOutcome::Commit, false)
+            let error = txn
+                .coordinate(crate::txn::TransactionOutcome::Commit)
                 .await
                 .expect_err("Chain must reject commit after rollback");
 
@@ -776,7 +893,7 @@ fn returned_write_errors_roll_back_partial_service_mutations() {
             .expect("rollback must release native write permits")
             .unwrap();
 
-            complete(&kernel, retry, crate::txn::TransactionOutcome::Commit).await;
+            complete(retry, crate::txn::TransactionOutcome::Commit).await;
             kernel.shutdown().await;
         }
     });
@@ -793,7 +910,7 @@ async fn ownerless_write_errors_do_not_select_a_decision() {
 
     for method in [Method::Put, Method::Post, Method::Delete] {
         let request = kernel
-            .begin_request(method, &target.to_string(), false, None)
+            .begin_request(method, &target.to_string(), None)
             .await
             .unwrap();
 
@@ -807,7 +924,7 @@ async fn ownerless_write_errors_do_not_select_a_decision() {
             Method::Get => unreachable!("mutation cases"),
         };
 
-        let error = match request.execute_bound(Some(body)).await {
+        let error = match request.execute_state(Some(body)).await {
             Err(error) => error,
             Ok(_) => panic!("static numeric addition has no mutation handler"),
         };
@@ -821,7 +938,7 @@ async fn ownerless_write_errors_do_not_select_a_decision() {
             }
         );
 
-        assert!(txn.raw_token().is_none());
+        assert!(!txn.has_claims());
         assert!(!txn.is_locked());
     }
 
@@ -839,7 +956,7 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
         let identity: pathlink::Link = "/service/test/native/1.0.0".parse().unwrap();
         let txn = service_txn(&kernel, &identity).await;
         stage_service(&kernel, &txn, identity.clone(), executable_service(true)).await;
-        complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+        complete(txn, crate::txn::TransactionOutcome::Commit).await;
         let txn = service_txn(&kernel, &identity).await;
         execute(
             &kernel,
@@ -853,7 +970,8 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
         )
         .await
         .unwrap();
-        complete(&kernel, txn.clone(), crate::txn::TransactionOutcome::Commit).await;
+
+        complete(txn.clone(), crate::txn::TransactionOutcome::Commit).await;
         kernel.shutdown().await;
         txn.id()
     });
@@ -871,9 +989,10 @@ fn service_recovery_preserves_expired_original_ids_and_rejects_invalid_frontiers
     let second = path.clone();
     let expected = committed.clone();
     crate::test_runtime::run(move || async move {
-        let kernel = open_at(second.clone(), std::time::Duration::from_millis(50), false)
+        let kernel = open_at(second.clone(), std::time::Duration::from_millis(500), false)
             .await
             .unwrap();
+
         // Before yielding to the newly started expiry task, recovery retains the WAL.
         assert_eq!(
             std::fs::read(second.join(format!(
@@ -950,7 +1069,7 @@ fn late_service_recovery_failure_never_publishes_or_reclaims_history() {
         )
         .await;
 
-        complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+        complete(install, crate::txn::TransactionOutcome::Commit).await;
         let mut ids = Vec::new();
         for n in [1_u64, 2] {
             let txn = service_txn(&kernel, &identity).await;
@@ -968,7 +1087,7 @@ fn late_service_recovery_failure_never_publishes_or_reclaims_history() {
             .unwrap();
 
             ids.push(txn.id());
-            complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+            complete(txn, crate::txn::TransactionOutcome::Commit).await;
         }
 
         kernel.shutdown().await;
@@ -1033,8 +1152,7 @@ fn late_service_recovery_failure_never_publishes_or_reclaims_history() {
 
 #[cfg(feature = "http-client")]
 mod rollback_propagation {
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use async_trait::async_trait;
     use pathlink::{Link, PathBuf, PathLabel, label, path_label};
@@ -1042,10 +1160,10 @@ mod rollback_propagation {
     use tc_ir::{Method, Scalar};
     use tokio::sync::{mpsc, oneshot};
 
-    use crate::{BoundRequest, State, TxnHandle, cluster::AsyncHash, kernel::request::KernelTarget};
     use super::{
         complete, executable_service, execute, open_at_with_gateway, service_txn, stage_service,
     };
+    use crate::{BoundRequest, State, TxnHandle, cluster::Resource, kernel::request::KernelTarget};
 
     const IDENTITY: PathLabel = path_label(&["service", "test", "rollback-propagation", "1.0.0"]);
 
@@ -1056,17 +1174,23 @@ mod rollback_propagation {
         mutations: std::sync::Mutex<Option<mpsc::Sender<Reply>>>,
     }
 
+    crate::test_gateway::delegate_rpc!(crate, Gateway, crate::LocalGateway);
+
     #[async_trait]
     impl crate::replication::ClusterGateway for Gateway {
-        async fn put(
+        async fn write(
             &self,
             _peer: &str,
             _token: &str,
             _txn: &TxnHandle,
             _target: &Link,
             _key: Scalar,
-            _value: State,
+            value: Option<State>,
         ) -> TCResult<()> {
+            if value.is_none() {
+                return Ok(());
+            }
+
             let gate = self.mutations.lock().unwrap().clone();
             if let Some(gate) = gate {
                 let (reply, result) = oneshot::channel();
@@ -1077,17 +1201,6 @@ mod rollback_propagation {
             } else {
                 Ok(())
             }
-        }
-
-        async fn delete(
-            &self,
-            _peer: &str,
-            _token: &str,
-            _txn: &TxnHandle,
-            _target: &Link,
-            _key: Scalar,
-        ) -> TCResult<()> {
-            Ok(())
         }
 
         async fn decide_resource(
@@ -1181,7 +1294,7 @@ mod rollback_propagation {
                 )
                 .await;
 
-                complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+                complete(install, crate::txn::TransactionOutcome::Commit).await;
 
                 let replicas = PathBuf::from(IDENTITY).append(label("replicas"));
                 let join = service_txn(&kernel, &identity).await.with_claims(vec![
@@ -1193,19 +1306,13 @@ mod rollback_propagation {
                     .inner
                     .services
                     .clone()
-                    .lookup(&join, &identity.path()[1..])
+                    .lookup_item(&join, &identity.path()[1..])
                     .await
-                    .unwrap()
-                    .exact_item()
                     .unwrap()
                     .unwrap();
 
                 service.claim(&join).await.unwrap();
-                let replica = kernel
-                    .inner
-                    .bootstrap
-                    .self_identity("http://replica.invalid".into())
-                    .unwrap();
+                let replica = crate::replication::test_replica(&join.id().to_string());
 
                 let hash = service.state().hash(&join).await.unwrap();
                 execute(
@@ -1213,15 +1320,15 @@ mod rollback_propagation {
                     Method::Put,
                     &replicas.to_string(),
                     Some(State::Tuple(vec![
-                        tc_value::Value::from(replica.endpoint.clone()).into(),
-                        crate::cluster::replica_put_state(&replica, hash),
+                        tc_value::Value::from(replica.endpoint().to_owned()).into(),
+                        replica.put_state(hash),
                     ])),
                     join.clone(),
                 )
                 .await
                 .unwrap();
 
-                complete(&kernel, join, crate::txn::TransactionOutcome::Commit).await;
+                complete(join, crate::txn::TransactionOutcome::Commit).await;
 
                 let txn = service_txn(&kernel, &identity).await;
                 execute(
@@ -1257,12 +1364,7 @@ mod rollback_propagation {
                     txn
                 };
 
-                let permit = kernel
-                    .txn_server
-                    .resources()
-                    .admit_request(txn.deadline())
-                    .await
-                    .unwrap();
+                let permit = kernel.admit_projection(txn.deadline()).await.unwrap();
 
                 let (mutations, mut pending_mutations) = mpsc::channel(1);
                 let executing = matches!(
@@ -1288,7 +1390,6 @@ mod rollback_propagation {
                     }),
                     txn.clone(),
                     permit,
-                    kernel.drain.admit().unwrap(),
                 );
 
                 let body = if executing {
@@ -1300,7 +1401,7 @@ mod rollback_propagation {
                     tc_value::Value::from(true).into()
                 };
 
-                let mut failed = Box::pin(request.execute_bound(Some(body)));
+                let mut failed = Box::pin(request.execute_state(Some(body)));
                 if executing {
                     let mutation = tokio::select! {
                         mutation = pending_mutations.recv() => mutation.unwrap(),
@@ -1441,16 +1542,16 @@ async fn open_at(
         path,
         ttl,
         bootstrap_required,
-        std::sync::Arc::new(crate::replication::LocalClusterGateway),
+        std::sync::Arc::new(crate::LocalGateway),
     )
     .await
 }
 
-async fn open_at_with_gateway(
+pub(crate) async fn open_at_with_gateway(
     path: std::path::PathBuf,
     ttl: std::time::Duration,
     bootstrap_required: bool,
-    replication: std::sync::Arc<dyn crate::replication::ClusterGateway>,
+    gateway: std::sync::Arc<dyn crate::gateway::RpcGateway>,
 ) -> tc_error::TCResult<Kernel> {
     let host_id = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
     Kernel::open(
@@ -1463,14 +1564,87 @@ async fn open_at_with_gateway(
                 ..Default::default()
             },
             actors: crate::auth::KeyringActorResolver::default(),
-            rpc: Arc::new(crate::gateway::LocalRpcGateway),
-            replication,
+            gateway,
+            local_origins: Vec::new(),
             psk_keys: &[hex::encode([7; 32])],
             bootstrap_required,
         },
-        |verifier| Arc::new(verifier),
+        None,
     )
     .await
+}
+
+#[cfg(feature = "http-client")]
+#[tokio::test]
+async fn host_policy_rejects_bearers_and_prevents_bootstrap_key_publication() {
+    let path = crate::txn::test_path("reject-peer");
+    let seed = Kernel::open(
+        KernelOptions {
+            data_dir: &path.join("data"),
+            workspace: &path.join("workspace"),
+            host_id: &"seed".parse().unwrap(),
+            limits: Default::default(),
+            actors: Default::default(),
+            gateway: Arc::new(crate::LocalGateway),
+            local_origins: Vec::new(),
+            psk_keys: &[hex::encode([7; 32])],
+            bootstrap_required: false,
+        },
+        Some(Box::new(|_| Err(TCError::unauthorized("peer denied")))),
+    )
+    .await
+    .unwrap();
+
+    let authority = seed.txn_server.protocol_authority();
+    let bearer = authority
+        .sign_until(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+            crate::auth::wire_claim(crate::Claim::new("/lib".parse().unwrap(), umask::USER_READ)),
+        )
+        .unwrap()
+        .into_jwt();
+
+    let error = seed
+        .begin_request(Method::Get, "/lib", Some(bearer))
+        .await
+        .err()
+        .expect("host policy rejects a valid bearer");
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
+
+    let peer = setup_with_ttl("joining", std::time::Duration::from_secs(10)).await;
+    let txn = peer.test_txn().await;
+    let identity = peer
+        .inner
+        .bootstrap
+        .self_identity("http://joining.invalid".into())
+        .unwrap();
+
+    let owner = txn.claim_owner().unwrap();
+    let (nonce, ciphertext) = peer
+        .inner
+        .bootstrap
+        .bootstrap_requests(txn.id(), &owner, &"/lib".parse().unwrap(), &identity)
+        .await
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+
+    let incoming = seed.test_seed_txn(txn.id()).unwrap();
+    let message = crate::State::from(vec![
+        crate::State::from(Value::from(nonce)),
+        crate::State::from(Value::from(ciphertext)),
+    ]);
+
+    let error = seed.inner.bootstrap(&incoming, message).await.unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::Unauthorized);
+
+    assert!(seed.inner.actors.public_key(identity.actor_id()).is_none());
+    drop(incoming);
+    drop(txn);
+    seed.shutdown().await;
+    peer.shutdown().await;
 }
 
 #[tokio::test]
@@ -1485,11 +1659,55 @@ async fn configured_seed_bootstrap_gates_readiness() {
 }
 
 #[tokio::test]
+async fn abandoned_service_installation_is_absent_after_cutoff_and_restart() {
+    let path = crate::txn::test_path("abandoned-service");
+    let ttl = std::time::Duration::from_secs(30);
+    let identity: pathlink::Link = "/service/dev/unpublished/1.0.0".parse().unwrap();
+    {
+        let kernel = open_at(path.clone(), ttl, false).await.unwrap();
+        let txn = service_txn(&kernel, &identity).await;
+        stage_service(&kernel, &txn, identity.clone(), executable_service(false)).await;
+        drop(txn);
+        crate::txn::server::tests::expire_services(&kernel).await;
+        kernel.shutdown().await;
+    }
+
+    let kernel = open_at(path, ttl, false).await.unwrap();
+    let txn = service_txn(&kernel, &identity).await;
+    assert!(
+        kernel
+            .test_services()
+            .lookup_item(&txn, &identity.path()[1..])
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    stage_service(&kernel, &txn, identity, executable_service(false)).await;
+    complete(txn, crate::TransactionOutcome::Commit).await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn service_discovery_and_delete_use_the_native_owner_path() {
     let kernel = setup("service-native").await;
     let identity: pathlink::Link = "/service/example-devco/catalog/1.0.0"
         .parse()
         .expect("identity");
+
+    // Rollback must release the complete nested installation, including native
+    // Chain contents, so the same name can be installed immediately.
+    let cancelled = service_txn(&kernel, &identity).await;
+    stage_service(
+        &kernel,
+        &cancelled,
+        identity.clone(),
+        executable_service(false),
+    )
+    .await;
+
+    complete(cancelled, crate::TransactionOutcome::Rollback).await;
+
     let manifest = tc_ir::Scalar::Map(tc_ir::Map::new());
     let txn = bind(&kernel).await;
     let txn = txn.with_claims(vec![crate::Claim::new(
@@ -1497,12 +1715,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
         umask::Mode::all(),
     )]);
 
-    let permit = kernel
-        .txn_server
-        .resources()
-        .admit_request(txn.deadline())
-        .await
-        .unwrap();
+    let permit = kernel.admit_projection(txn.deadline()).await.unwrap();
 
     let request = BoundRequest::new(
         kernel.clone(),
@@ -1510,11 +1723,10 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
         KernelTarget::Application(SERVICE_ROOT.into()),
         txn.clone(),
         permit,
-        kernel.drain.admit().unwrap(),
     );
 
     let state = request
-        .execute_bound(Some(crate::State::Tuple(vec![
+        .execute_state(Some(crate::State::Tuple(vec![
             tc_value::Value::Link(identity.clone()).into(),
             manifest.into(),
         ])))
@@ -1545,7 +1757,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
     .await
     .expect_err("Service execution suffixes are not routed");
     assert_eq!(execution.code(), tc_error::ErrorKind::NotFound);
-    complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+    complete(txn, crate::txn::TransactionOutcome::Commit).await;
     let txn = bind(&kernel).await;
     let txn = txn.with_claims(vec![crate::Claim::new(
         identity.clone(),
@@ -1561,6 +1773,17 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
     .await
     .expect_err("a non-null deletion body must be rejected");
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
+    kernel
+        .test_services()
+        .lookup_item(&txn, &identity.path()[1..])
+        .await
+        .unwrap()
+        .unwrap()
+        .claim(&txn)
+        .await
+        .expect("enlist the item before attempting structural deletion");
+
     let error = execute(
         &kernel,
         Method::Delete,
@@ -1572,7 +1795,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
     .expect_err("an admitted item cannot become its namespace's structural mutation");
 
     assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
-    complete(&kernel, txn, crate::txn::TransactionOutcome::Rollback).await;
+    complete(txn, crate::txn::TransactionOutcome::Rollback).await;
 
     let txn = service_txn(&kernel, &identity).await;
     execute(
@@ -1585,7 +1808,7 @@ async fn service_discovery_and_delete_use_the_native_owner_path() {
     .await
     .expect("delete Service in a fresh namespace transaction");
 
-    complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+    complete(txn, crate::txn::TransactionOutcome::Commit).await;
     let error = execute(
         &kernel,
         Method::Get,
@@ -1642,7 +1865,7 @@ async fn immutable_library_and_service_reinstalls_preserve_numeric_families() {
                 crate::txn::TransactionOutcome::Commit
             };
 
-            complete(&kernel, txn, outcome).await;
+            complete(txn, outcome).await;
         }
     }
 }
@@ -1744,7 +1967,7 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
             crate::txn::TransactionOutcome::Commit
         };
 
-        complete(&kernel, txn, outcome).await;
+        complete(txn, outcome).await;
     }
 
     let txn = bind(&kernel).await;
@@ -1830,7 +2053,7 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
     .unwrap_err();
 
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
-    complete(&kernel, install, crate::txn::TransactionOutcome::Rollback).await;
+    complete(install, crate::txn::TransactionOutcome::Rollback).await;
 
     let child = pathlink::Link::from(CHILD);
     let install = bind(&kernel)
@@ -1852,26 +2075,26 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
     .await
     .unwrap();
 
-    complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+    complete(install, crate::txn::TransactionOutcome::Commit).await;
 
     let txn = bind(&kernel).await;
-    // Establish ordinary resource ownership before issuing dependency calls.
-    execute(
-        &kernel,
-        Method::Get,
-        &identity.to_string(),
-        None,
-        txn.clone(),
-    )
-    .await
-    .unwrap();
+    // The fixture invokes a method directly in an already participating transaction.
+    kernel
+        .test_classes()
+        .lookup_item(&txn, &identity.path()[1..])
+        .await
+        .unwrap()
+        .unwrap()
+        .claim(&txn)
+        .await
+        .unwrap();
 
     let args = || crate::State::Map(tc_ir::Map::new());
 
-    let scoped = txn.for_application(std::sync::Arc::new(crate::txn::DependencyScope::new(
-        identity.clone(),
-        Default::default(),
-    )));
+    let scoped = txn.clone().for_application(
+        std::sync::Arc::new(crate::txn::DependencyScope::new(identity.clone(), [])),
+        tc_ir::Method::Post,
+    );
 
     scoped
         .execute_op(
@@ -1947,7 +2170,7 @@ async fn class_instance_routes_bound_methods_with_concrete_self() {
             crate::txn::TransactionOutcome::Commit
         };
 
-        complete(&kernel, delete, outcome).await;
+        complete(delete, outcome).await;
     }
 
     drop(txn);
@@ -1982,7 +2205,7 @@ async fn binds_an_ownerless_transaction_for_native_execution() {
     let kernel = setup("ownerless").await;
     let deadline = kernel.deadline();
     let request = kernel
-        .begin_request(Method::Get, "/state/scalar/value/number/add", false, None)
+        .begin_request(Method::Get, "/state/scalar/value/number/add", None)
         .await
         .expect("bind transaction");
 
@@ -2001,17 +2224,20 @@ async fn decisions_delegate_repeatedly_until_time_based_finalization() {
         .claim(&txn)
         .await
         .expect("claim resource");
-    kernel
-        .coordinate(&txn, crate::txn::TransactionOutcome::Rollback, false)
+
+    txn.coordinate(crate::txn::TransactionOutcome::Rollback)
         .await
         .expect("first decision");
-    kernel
-        .coordinate(&txn, crate::txn::TransactionOutcome::Rollback, false)
-        .await
-        .expect("duplicate decision");
 
-    let error = kernel
-        .coordinate(&txn, crate::txn::TransactionOutcome::Commit, false)
+    txn.decide_local(
+        &kernel.test_libraries().path().clone().into(),
+        crate::TransactionOutcome::Rollback,
+    )
+    .await
+    .expect("duplicate decision");
+
+    let error = txn
+        .coordinate(crate::txn::TransactionOutcome::Commit)
         .await
         .expect_err("the signed decision cannot change its outcome");
 
@@ -2044,7 +2270,7 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
     )
     .await;
 
-    complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+    complete(install, crate::txn::TransactionOutcome::Commit).await;
 
     let txn = service_txn(&kernel, &identity).await;
     execute(
@@ -2075,19 +2301,22 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
         panic!("expected a native BTree member");
     };
 
-    let active_bearer = txn.raw_token().expect("protocol token").to_string();
+    let active_bearer = txn.test_bearer();
     let error = match kernel
         .begin_request(
             Method::Put,
             &format!("{identity}?txn_id={}", txn.id()),
-            true,
             Some(active_bearer),
         )
+        .await
+        .unwrap()
+        .execute_state(None)
         .await
     {
         Ok(_) => panic!("active work authority is not a decision lock"),
         Err(error) => error,
     };
+
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
     let bearer = kernel.test_txn_server().test_decision_bearer(&txn);
     let resources = txn.claimed_paths();
@@ -2095,14 +2324,13 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
         .begin_request(
             Method::Put,
             &format!("{identity}/suffix?txn_id={}", txn.id()),
-            true,
             Some(bearer.clone()),
         )
         .await
         .expect("bind suffix decision");
 
     let error = request
-        .execute_bound(None)
+        .execute_state(None)
         .await
         .map(|_| ())
         .expect_err("a suffix is not a resource decision target");
@@ -2126,14 +2354,13 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
         .begin_request(
             Method::Put,
             &format!("/service/example-devco/other/1.0.0?txn_id={}", txn.id()),
-            true,
             Some(bearer.clone()),
         )
         .await
         .expect("bind missing decision");
 
     let error = request
-        .execute_bound(None)
+        .execute_state(None)
         .await
         .map(|_| ())
         .expect_err("an unenlisted resource cannot be decided");
@@ -2157,7 +2384,6 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
         .begin_request(
             Method::Put,
             &format!("{identity}?txn_id={}", txn.id()),
-            true,
             Some(bearer.clone()),
         )
         .await
@@ -2165,7 +2391,7 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
 
     assert!(
         request
-            .execute_bound(None)
+            .execute_state(None)
             .await
             .expect("resource decision")
             .is_none()
@@ -2184,14 +2410,14 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
         .begin_request(
             Method::Put,
             &format!("{identity}?txn_id={}", txn.id()),
-            true,
             Some(bearer.clone()),
         )
         .await
         .expect("bind duplicate resource decision");
+
     assert!(
         duplicate
-            .execute_bound(None)
+            .execute_state(None)
             .await
             .expect("duplicate decision")
             .is_none()
@@ -2202,7 +2428,6 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
             .begin_request(
                 Method::Put,
                 &format!("{resource}?txn_id={}", txn.id()),
-                true,
                 Some(bearer.clone()),
             )
             .await
@@ -2210,7 +2435,7 @@ async fn a_locked_empty_put_decides_only_its_exact_resource() {
 
         assert!(
             request
-                .execute_bound(None)
+                .execute_state(None)
                 .await
                 .expect("resource decision")
                 .is_none()
@@ -2235,23 +2460,31 @@ async fn an_unlocked_empty_mutation_is_ordinary_invalid_input() {
     let kernel = setup("unlocked-empty-mutation").await;
     for method in [Method::Put, Method::Delete] {
         let error = match kernel
-            .begin_request(method, "/service/example-devco/catalog/1.0.0", true, None)
+            .begin_request(method, "/service/example-devco/catalog/1.0.0", None)
+            .await
+            .unwrap()
+            .execute_state(None)
             .await
         {
             Ok(_) => panic!("unlocked empty mutation must be rejected"),
             Err(error) => error,
         };
+
         assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
     }
-    kernel
-        .begin_request(
-            Method::Delete,
-            "/service/example-devco/catalog/1.0.0",
-            false,
-            None,
-        )
+
+    let request = kernel
+        .begin_request(Method::Delete, "/service/example-devco/catalog/1.0.0", None)
         .await
-        .expect("explicit null body binds ordinary deletion");
+        .unwrap();
+
+    let error = request
+        .execute_state(Some(crate::State::default()))
+        .await
+        .err()
+        .unwrap();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::NotFound);
 }
 
 #[path = "request_protocol.rs"]
@@ -2263,7 +2496,7 @@ mod tensor_service;
 async fn shutdown_waits_for_request_ownership_and_is_repeatable() {
     let kernel = setup("request-drain").await;
     let request = kernel
-        .begin_request(Method::Get, "/state/scalar/value/number", true, None)
+        .begin_request(Method::Get, "/state/scalar/value/number", None)
         .await
         .unwrap();
 
@@ -2271,7 +2504,7 @@ async fn shutdown_waits_for_request_ownership_and_is_repeatable() {
     kernel.begin_shutdown();
     assert!(!kernel.is_ready());
     assert!(
-        matches!(kernel.begin_request(Method::Get, "/state", true, None).await,
+        matches!(kernel.begin_request(Method::Get, "/state", None).await,
         Err(error) if error.code() == tc_error::ErrorKind::Unavailable)
     );
 

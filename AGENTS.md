@@ -31,7 +31,10 @@ distributed decisions or terminating the host.
   and direct `Transact` delegation. Participation retains active calls and attempted
   dependencies until cutoff; it is not a decision ledger, recovery registry,
   reconciliation policy, or per-resource signing key.
-- Ordinary enrollment returns the resolved participation to the call owner.
+- The selected Cluster scopes ordinary participation to the operation, including
+  bootstrap work. Returning a result or cancelling the operation releases its call.
+  Enlist local mutations at the admitted destination and remote mutations at
+  attempted delivery. Keep failed sends enrolled through cutoff.
   Decisions validate their envelope before authenticating participation; directory
   dispatch does not pre-enroll decision requests.
 - `TxnServer` owns allocation, verification, fixed expiry, the durable frontier,
@@ -48,26 +51,32 @@ distributed decisions or terminating the host.
 
 ## Requests and adapters
 
-- `Kernel::new` completes recovery validation and starts expiry before returning.
-  Adapters receive the finished kernel.
-- `Kernel::begin_request` and `BoundRequest` are the single top-level admission
-  path. HTTP and PyO3 do not bind transactions, route applications, select
-  outcomes, or stage resources independently. Delegated Gateway calls inherit
-  transaction authority and execution limits; same-host dependencies do not
-  construct another bound request or gain completion authority. Remote calls
-  enter the receiving host as participants.
-- `Kernel::begin_request` derives the host's absolute deadline. Callers may
-  cancel earlier but cannot extend execution beyond host policy. The bound
-  request's transaction accessor is the deliberate trusted-native capability edge used
-  by native response handles; decoded or foreign values never construct one.
+- `Kernel::new` constructs the replication issuer from the host's protocol
+  authority and actor directory, completes recovery validation, and starts
+  expiry before returning. Adapters receive the finished kernel.
+- HTTP inspection at `/healthz`, `/host/metrics`, and `/host/public_key` uses
+  request admission without allocating a transaction. Reject `txn_id` on these
+  routes and require exactly one `key` argument for public-key lookup.
+- HTTP and PyO3 use the shared kernel request path for transaction binding,
+  routing, resource admission, completion, and terminal handoff. Delegated
+  Gateway calls inherit transaction authority and execution limits. Remote
+  calls enter the receiving host as participants.
+- Start `Kernel::deadline` before processing request metadata and pass it to
+  the kernel request operation. The kernel runs input preparation under the
+  bound deadline, which transaction expiry may shorten. It lends the
+  transaction to trusted input construction code. Constrain
+  input decoders to `StorageContext` so they can allocate collections without
+  invoking operations. Input construction stays within the request deadline.
+  Decoded and foreign values cannot construct a transaction.
 - `Cluster<Dir<T>>::lookup` selects the owning resource through transactional
   directory membership; traversal alone does not claim ancestor leadership.
   The selected owner admits the call. Live routing never scans for a
   semantic-version boundary. Missing nonempty suffixes return `NotFound`.
 - Ordinary operations invoke the selected native verb closure directly. A
-  locked exact bodyless PUT or DELETE is interpreted by the resolved Cluster as
-  commit or rollback. An
-  unlocked absent mutation is invalid; explicit JSON `null` is ordinary delete.
+  locked bodyless PUT or DELETE is validated once by the bound request. Local
+  and inbound decisions use exact lookup and delegate the outcome directly to
+  the selected Cluster. An unlocked absent mutation is invalid. Explicit JSON
+  `null` is ordinary delete.
 - Native handlers exchange `State<TxnHandle>` directly. HTTP encodes at the
   network boundary; WASM encodes at the sandbox boundary; PyO3 projection lives
   only in `client/rust`.
@@ -77,14 +86,18 @@ distributed decisions or terminating the host.
   `NotFound`.
 - Use Hyper's header names and the shared HTTP `ContentType` when interpreting
   or emitting a body media type. Keep `Accept` negotiation with response selection.
-- The bound request selects the application body contract and size limit. HTTP
+- The bound request derives upload admission from the method and application target. HTTP
   selects the wire codec and delegates definition and State decoding. HTTP and PyO3
   supply their bounded inputs and retain the request through projection.
-- HTTP pull-decodes application definitions directly into their canonical `(Link, Scalar)`
-  definition. Admission is a request-local capacity lease, never a binary body
-  carrier. Only raw WASM is materialized as bytes because those bytes are the
-  semantic application value; the lease remains held through installation and
-  terminal response success.
+  Inspect unknown-length native bodies without consuming the first payload
+  chunk. The bounded decoder charges each byte once. Native definitions use
+  `Definition::into_state` to check retained size after bounded construction.
+  Peer writes verify the response for an installation or an ordinary mutation.
+- A bound installation reserves application capacity before its input is read
+  or lowered. Adapters enforce the returned byte limit. The request owns the
+  lease through execution, cancellation cleanup, and the terminal result.
+  HTTP pull-decodes definitions directly into their canonical `(Link, Scalar)`
+  form. Raw WASM is materialized as bytes because they are the application value.
 - Domain and protocol values expose `destream` codecs. HTTP defaults to JSON
   and negotiates TBON for peer traffic. Storage owners select and stream their codec. A
   contiguous buffer is permitted only for semantic bytes or an intrinsically
@@ -139,16 +152,20 @@ distributed decisions or terminating the host.
 
 ## Transactions and replication
 
-- Ordinary owner PUT/POST/DELETE execution commits before returning its State
-  for projection. Returned execution errors roll back through the locally owned,
-  claimed coordinator. Participants, ownerless work, and locked decisions never
+- Ordinary owner PUT/POST/DELETE and seed mutations share kernel completion
+  before projection or publication. Bootstrap holds its own single admission
+  slot through cleanup so inbound decision callbacks can run. The local owner
+  rolls back execution errors through the claimed coordinator.
+  Participants, ownerless work, and locked decisions never
   coordinate another decision. There is no successful-mutation flag.
 - GET execution and descendants are read-only, including forwarded POST work.
   Reject actual PUT/DELETE effects before mutation; pure calculations and fresh
   literal construction remain available.
 - The coordinator is the first selected resource after ownership in signed claim
-  order, never a mirrored or sorted path. Dependent calls branch authority and
-  retain attempted dependencies, including failed deliveries, at their owner.
+  order, never a mirrored or sorted path. The transaction validates and interprets
+  its signing history. Clusters verify and retain exact-resource participation.
+  Dependent calls branch authority and retain attempted dependencies, including
+  failed deliveries, at their owner.
 - Resource admission, enrollment, and sealing share one short mutex. A sealed
   resource rejects late work; active calls make a decision return `Conflict`.
   Tokens cover whole execution calls. An untouched replica may accept sealed
@@ -159,9 +176,10 @@ distributed decisions or terminating the host.
   descendant admission before structural work; reject enlisted descendants or
   affected replica identities that differ from the namespace's. Never remove
   the coordinating owner or claim descendants merely for structural traversal.
-- Execute PUT/DELETE locally, then replicate successful work. Execute composed
-  POST once and propagate its dependent calls. A failed peer may be evicted only
-  while surviving replicas retain a strict majority.
+- Execute each Service method once. Replicate the successful Chain writes
+  under their original transaction, including the captured PUT values.
+  Cross-application writes require POST. Conflicts, overload, and oversized
+  requests preserve membership. Eviction requires a surviving strict majority.
 - The owner signs commit or rollback on its transaction lock. Decision branches
   carry signed exact-resource ancestry and that outcome. Recipients authenticate
   backedges against their retained leader; only the local leader skips them,
@@ -169,8 +187,11 @@ distributed decisions or terminating the host.
   allow duplicate diamond delivery through idempotent lifecycle methods.
   Leaders propagate decisions before local application; replicas do not forward.
   Delivery is fail-fast, without an outcome or retry ledger.
-- Projection retains the request deadline, capacity, and shutdown ownership but
-  selects no deferred decision. Failure or abandonment cannot undo a completed
+  The mutation worker retains admission while started local decisions drain.
+  A caller timeout or failed sibling send cannot cancel local application.
+  Commit must finish by fixed work expiry and rollback by its existing deadline.
+- Projection holds capacity and shutdown ownership while active and selects no
+  deferred decision. Failure or abandonment cannot undo a completed
   commit. Keep Chain's failed-task rejection. The request task retains admission
   through cancellation rollback. Eligible cleanup receives a fresh bounded host
   request deadline; it does not renew expiry or authorize new work. Cleanup failure
@@ -190,7 +211,7 @@ distributed decisions or terminating the host.
   candidates only; add no global peer registry, join/action endpoint, or adapter
   control route. Bootstrap joins each exact directory and item separately,
   preserving the joining host's signed ownership while the seed adds leadership.
-  Validate returned authority before adoption; an owner on a joining replica
+  Verify bootstrap claims before publishing a peer key; an owner on a joining replica
   delegates its decision to the resource leader before local application.
 - The [Service contract](SERVICE_CONTRACT.md#source-and-adaptation)
   documents deliberate differences from v1: read-only GET, returned-error
@@ -220,13 +241,15 @@ distributed decisions or terminating the host.
 - Resources return native State; bound requests own execution and completion.
   Adapters encode ordinary results without resource-specific response flags or
   alternate serialization pipelines. Raw WASM is an upload representation only.
-- Open adapter views through the terminal response and share synchronous deadline
-  checks through `Deadline::check`. Adapters own encoding and foreign conversion;
-  derive a pending result's deadline from its terminal response.
-- Preserve one absolute deadline and request ownership through terminal projection.
-  Projection does not defer or revise the completed execution decision. Native
-  handoff must not serialize values, and embedded callers explicitly drain their
-  kernel after consuming or dropping retained results.
+- Open adapter views through the terminal response. Adapters own encoding and
+  foreign conversion and use the response's scope check after conversion.
+- HTTP retains the request's deadline and admission through response streaming.
+  Native handoff releases admission. The first native projection acquires capacity
+  under the original deadline, and subsequent reads inherit fixed transaction
+  expiry. The host releases idle payloads at the first projection deadline
+  unless projection has succeeded. HTTP streams and native cursors release idle
+  sources and admission on transaction closure, deadline, or shutdown. Wake pending readers
+  independently of cutoff progress and drain active polls before cleanup.
 - Keep composed futures small: avoid nested inline collections and retain boxing
   at measured stack boundaries. End-to-end transport regressions run on ordinary
   worker stacks without inherited stack-size overrides.

@@ -1,81 +1,93 @@
+pub use crate::txn::wire::split_path_and_txn_id;
+
 pub(crate) const HOST_ROOT: &str = "/host";
+
+#[cfg(feature = "http-server")]
 pub(crate) const HOST_HEALTH: &str = "/healthz";
-pub(crate) const HOST_ROOT_PREFIX: &str = "/host/";
+#[cfg(feature = "http-server")]
 pub(crate) const HOST_METRICS: &str = "/host/metrics";
+#[cfg(feature = "http-server")]
 pub(crate) const HOST_PUBLIC_KEY: &str = "/host/public_key";
-pub(crate) const HOST_AUTH_CONTEXT: &str = "/host/auth/context";
+pub(crate) const HOST_AUTH_CONTEXT: pathlink::PathLabel =
+    pathlink::path_label(&["host", "auth", "context"]);
+
 pub const HOST_TXN_PREFIX: &str = "/host/txn/";
 
-pub(crate) fn application_root(target: &pathlink::Link) -> Option<&str> {
-    let root = target.path().first()?.as_str();
-    matches!(root, "lib" | "class" | "service").then_some(root)
+pub(crate) fn application_root(target: &pathlink::Link) -> Option<&'static str> {
+    match target.path().first()?.as_str() {
+        "lib" => Some("lib"),
+        "class" => Some("class"),
+        "service" => Some("service"),
+        _ => None,
+    }
 }
 
-#[cfg(feature = "http-client")]
-pub(crate) fn is_application_root(target: &pathlink::Link) -> bool {
-    target.path().len() == 1 && application_root(target).is_some()
+/// The application namespace receiving an ordinary installation PUT.
+pub fn installation_root(
+    method: tc_ir::Method,
+    target: &pathlink::Link,
+) -> Option<pathlink::Label> {
+    if method == tc_ir::Method::Put && target.path().len() == 1 {
+        application_root(target).map(pathlink::label)
+    } else {
+        None
+    }
 }
 
-pub(crate) fn validate_identity(
-    identity: &pathlink::Link,
+pub(crate) fn within_application(identity: &pathlink::Link, target: &pathlink::Link) -> bool {
+    target.host() == identity.host() && target.path().starts_with(identity.path())
+}
+
+pub(crate) fn reserved_segment(segment: &pathlink::PathSegment) -> bool {
+    matches!(segment.as_str(), ".txfs" | ".native" | "replicas")
+}
+
+pub(crate) fn validate_identity<'a>(
+    identity: &'a pathlink::Link,
     expected_root: &str,
-) -> tc_error::TCResult<Vec<tc_ir::Id>> {
+) -> tc_error::TCResult<&'a [tc_ir::Id]> {
     if identity.host().is_some() {
         return Err(tc_error::TCError::bad_request(
             "an installed application identity must be local",
         ));
     }
-    let (root, segments, suffix) = split_application_link(identity)?;
-    if root != expected_root || !suffix.is_empty() || !is_identity_segments(&segments) {
+
+    let (path, suffix) = split_application_link(identity)?;
+    if path[0].as_str() != expected_root || !matches!(suffix, Some([])) {
         return Err(tc_error::TCError::bad_request(format!(
             "expected an exact /{expected_root} application identity"
         )));
     }
-    Ok(segments)
-}
 
-fn is_identity_segments(segments: &[tc_ir::Id]) -> bool {
-    segments.len() >= 3
-        && segments[..segments.len() - 1]
-            .iter()
-            .all(|segment| segment.as_str() != "replicas")
-        && segments
-            .last()
-            .is_some_and(|version| semver::Version::parse(version.as_str()).is_ok())
+    Ok(&path[1..])
 }
 
 pub(crate) fn application_identity(target: &pathlink::Link) -> tc_error::TCResult<pathlink::Link> {
-    let (_, segments, _) = split_application_link(target)?;
-    let Some(version) = segments.last() else {
-        return Err(tc_error::TCError::bad_request(
-            "application target has no version",
-        ));
-    };
-    if semver::Version::parse(version.as_str()).is_err() {
+    let (path, suffix) = split_application_link(target)?;
+    if suffix.is_none() {
         return Err(tc_error::TCError::bad_request(
             "application target has no terminal version",
         ));
     }
-    let path = pathlink::PathBuf::from_slice(&target.path()[..segments.len() + 1]);
+
+    let path = pathlink::PathBuf::from_slice(path);
     Ok(match target.host().cloned() {
         Some(host) => pathlink::Link::new(host, path),
         None => path.into(),
     })
 }
 
+/// Return the application path including its root, and a suffix only for versioned paths.
 pub(crate) fn split_application_link(
     target: &pathlink::Link,
-) -> tc_error::TCResult<(&str, Vec<tc_ir::Id>, &[pathlink::PathSegment])> {
+) -> tc_error::TCResult<(&[tc_ir::Id], Option<&[pathlink::PathSegment]>)> {
     let path = target.path();
-    let root = path
-        .first()
-        .ok_or_else(|| tc_error::TCError::bad_request("an application path is empty"))?
-        .as_str();
-    if !matches!(root, "lib" | "class" | "service") {
-        return Err(tc_error::TCError::bad_request(format!(
-            "unsupported application root /{root}"
-        )));
+    if application_root(target).is_none() {
+        return Err(tc_error::TCError::bad_request(
+            "expected an application root",
+        ));
     }
+
     let version = path[1..]
         .iter()
         .position(|segment| semver::Version::parse(segment.as_str()).is_ok())
@@ -86,23 +98,27 @@ pub(crate) fn split_application_link(
             "an application identity requires a publisher and resource before its version",
         ));
     }
-    let mut segments = Vec::with_capacity(structural_end.saturating_sub(1));
+
     for segment in &path[1..structural_end] {
-        if matches!(segment.as_str(), ".txfs" | ".native" | "replicas") {
+        if reserved_segment(segment) {
             return Err(tc_error::TCError::bad_request(format!(
                 "{} is a reserved application segment",
                 segment.as_str()
             )));
         }
-        segments.push(segment.as_str().parse().map_err(|error| {
-            tc_error::TCError::bad_request(format!("invalid application path segment: {error}"))
-        })?);
     }
-    let suffix = version.map_or(&path[path.len()..], |version| &path[version + 1..]);
-    Ok((root, segments, suffix))
+
+    let suffix = version.map(|version| &path[version + 1..]);
+    Ok((&path[..structural_end], suffix))
 }
-pub(crate) fn transaction_path(txn_id: tc_ir::TxnId) -> String {
-    format!("{HOST_TXN_PREFIX}{txn_id}")
+
+pub(crate) fn transaction_path(txn_id: tc_ir::TxnId) -> pathlink::PathBuf {
+    pathlink::PathBuf::from(pathlink::path_label(&["host", "txn"])).append(
+        txn_id
+            .to_string()
+            .parse::<tc_ir::Id>()
+            .expect("transaction ID"),
+    )
 }
 
 #[cfg(feature = "http-client")]
@@ -125,10 +141,11 @@ pub(crate) fn append_kernel_txn_id(
     Ok(url.as_str().to_string())
 }
 
-pub(crate) fn normalize_path(path: &str) -> &str {
-    if path.len() > 1 {
-        path.trim_end_matches('/')
-    } else {
-        path
-    }
+pub(crate) fn is_auth_context(target: &pathlink::Link) -> bool {
+    target.host().is_none()
+        && target
+            .path()
+            .iter()
+            .map(|id| id.as_str())
+            .eq(HOST_AUTH_CONTEXT[..].iter().copied())
 }

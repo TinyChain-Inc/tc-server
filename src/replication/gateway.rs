@@ -6,23 +6,15 @@ use tc_error::TCResult;
 /// transaction's local authorization token.
 #[async_trait]
 pub trait ClusterGateway: Send + Sync + 'static {
-    async fn put(
+    /// Deliver an ordinary PUT with a value or a DELETE with only its key.
+    async fn write(
         &self,
         peer: &str,
         token: &str,
         txn: &crate::TxnHandle,
         target: &pathlink::Link,
         key: tc_ir::Scalar,
-        value: crate::State,
-    ) -> TCResult<()>;
-
-    async fn delete(
-        &self,
-        peer: &str,
-        token: &str,
-        txn: &crate::TxnHandle,
-        target: &pathlink::Link,
-        key: tc_ir::Scalar,
+        value: Option<crate::State>,
     ) -> TCResult<()>;
 
     async fn decide_resource(
@@ -35,31 +27,33 @@ pub trait ClusterGateway: Send + Sync + 'static {
     ) -> TCResult<()>;
 }
 
-/// Explicit single-host cluster capability.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalClusterGateway;
+impl dyn ClusterGateway {
+    pub(crate) async fn deliver(
+        &self,
+        peer: &str,
+        txn: &crate::TxnHandle,
+        resource: &pathlink::PathBuf,
+        outcome: crate::TransactionOutcome,
+    ) -> TCResult<()> {
+        let _permit = txn.admit_outbound().await?;
+        txn.with_bearer(async |token| {
+            self.decide_resource(peer, token, txn, resource, outcome)
+                .await
+        })
+        .await
+    }
+}
 
 #[async_trait]
-impl ClusterGateway for LocalClusterGateway {
-    async fn put(
+impl ClusterGateway for crate::LocalGateway {
+    async fn write(
         &self,
         _peer: &str,
         _token: &str,
         _txn: &crate::TxnHandle,
         _target: &pathlink::Link,
         _key: tc_ir::Scalar,
-        _value: crate::State,
-    ) -> TCResult<()> {
-        Err(tc_error::TCError::bad_gateway("local cluster has no peers"))
-    }
-
-    async fn delete(
-        &self,
-        _peer: &str,
-        _token: &str,
-        _txn: &crate::TxnHandle,
-        _target: &pathlink::Link,
-        _key: tc_ir::Scalar,
+        _value: Option<crate::State>,
     ) -> TCResult<()> {
         Err(tc_error::TCError::bad_gateway("local cluster has no peers"))
     }

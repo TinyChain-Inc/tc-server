@@ -7,6 +7,10 @@ use tc_value::Value;
 
 use super::*;
 
+fn reference(name: &str) -> Scalar {
+    Scalar::from(TCRef::Id(name.parse().unwrap()))
+}
+
 async fn dense_tensor(
     txn: &crate::TxnHandle,
     shape: &[u64],
@@ -67,6 +71,97 @@ async fn request_budget_is_shared_by_nested_handle_clones() {
     assert_eq!(error.code(), tc_error::ErrorKind::Unavailable);
 }
 
+#[test]
+fn schedule_orders_providers_and_releases_values_after_their_last_consumer() {
+    let input: Id = "input".parse().unwrap();
+    let left: Id = "left".parse().unwrap();
+    let right: Id = "right".parse().unwrap();
+    let capture: Id = "result".parse().unwrap();
+    let mut resolved = HashMap::from([
+        (input.clone(), State::default()),
+        ("unused".parse().unwrap(), State::default()),
+    ]);
+
+    let next: Id = "next".parse().unwrap();
+    let mut bindings = HashMap::from([
+        ("unreachable".parse().unwrap(), Scalar::from(0_u64)),
+        (left.clone(), reference("$input")),
+        (right.clone(), reference("$input")),
+        (
+            next.clone(),
+            Scalar::Tuple(vec![reference("$input"), reference("$left")]),
+        ),
+        (
+            capture.clone(),
+            Scalar::Tuple(vec![reference("$next"), reference("$right")]),
+        ),
+    ]);
+
+    let (providers, release) = schedule(&capture, &mut bindings, &mut resolved, 10, 10).unwrap();
+    assert_eq!(bindings.len(), 4);
+    assert_eq!(resolved.len(), 1);
+
+    assert!(resolved.contains_key(&input));
+
+    assert_eq!(
+        providers,
+        [
+            (0, left.clone()),
+            (0, right.clone()),
+            (1, next.clone()),
+            (2, capture)
+        ]
+    );
+
+    assert_eq!(release.len(), 4);
+
+    assert!(release[..2].contains(&(1, input)));
+    assert!(release[..2].contains(&(1, left)));
+    assert!(release[2..].contains(&(2, right)));
+    assert!(release[2..].contains(&(2, next)));
+}
+
+#[test]
+fn scheduler_bounds_edges_and_handles_a_deep_chain_iteratively() {
+    let mut fan_in = HashMap::from([
+        (
+            "result".parse().unwrap(),
+            Scalar::Tuple(vec![reference("$left"), reference("$right")]),
+        ),
+        ("left".parse().unwrap(), Scalar::from(1_u64)),
+        ("right".parse().unwrap(), Scalar::from(2_u64)),
+    ]);
+
+    let error = schedule(
+        &"result".parse().unwrap(),
+        &mut fan_in,
+        &mut HashMap::new(),
+        10,
+        1,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
+    let mut chain = HashMap::new();
+    chain.insert("n0000".parse().unwrap(), Scalar::from(0_u64));
+    for index in 1..4_096 {
+        let id: Id = format!("n{index:04}").parse().unwrap();
+        chain.insert(id, reference(&format!("$n{:04}", index - 1)));
+    }
+
+    let (providers, _) = schedule(
+        &"n4095".parse().unwrap(),
+        &mut chain,
+        &mut HashMap::new(),
+        4_096,
+        4_095,
+    )
+    .expect("iterative chain planning");
+
+    assert!(providers.iter().map(|(level, _)| *level).eq(0..4_096));
+}
+
 #[tokio::test]
 async fn graph_shape_limits_are_checked_before_provider_execution() {
     let mut limits = crate::HostLimits::default();
@@ -88,6 +183,34 @@ async fn graph_shape_limits_are_checked_before_provider_execution() {
 
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
     assert!(error.to_string().contains("provider limit"));
+}
+
+#[tokio::test]
+async fn a_reachable_cycle_rejects_the_graph_before_ready_calls_run() {
+    let txn = crate::txn::test_txn("cycle").await;
+    let op = OpDef::Post(vec![
+        ("a".parse().unwrap(), reference("$b")),
+        ("b".parse().unwrap(), reference("$a")),
+        (
+            "ready".parse().unwrap(),
+            TCRef::Op(OpRef::Get((
+                Subject::Link("/state/missing".parse().unwrap()),
+                Scalar::default(),
+            )))
+            .into(),
+        ),
+        (
+            "result".parse().unwrap(),
+            Scalar::Tuple(vec![reference("$ready"), reference("$a")]),
+        ),
+    ]);
+
+    // Executing the ready provider first would return NotFound.
+    let error = execute(&txn, op, State::Map(Map::new()), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 }
 
 #[tokio::test]
@@ -307,7 +430,29 @@ async fn nested_opdef_cannot_shadow_parent_bindings() {
         .await
         .expect_err("reject nested shadowing");
 
-    assert!(error.to_string().contains("shadowed OpDef binding $_tmp1"));
+    assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+
+    let op = OpDef::Post(vec![(
+        "result".parse().unwrap(),
+        TCRef::ForEach(Box::new(tc_ir::ForEach::new(
+            Scalar::Tuple(Vec::new()),
+            Scalar::Op(OpDef::Post(vec![(
+                "each".parse().unwrap(),
+                reference("$item"),
+            )])),
+            "item".parse().unwrap(),
+        )))
+        .into(),
+    )]);
+
+    for name in ["self", "item", "result"] {
+        let params = Map::from_iter([(name.parse().unwrap(), State::default())]);
+        let error = execute(&txn, op.clone(), State::Map(params), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+    }
 }
 
 #[tokio::test]
@@ -400,7 +545,6 @@ async fn captured_operation_must_fit_before_a_dependent_can_read_it() {
 
     let kernel = test_kernel("captured-operation-depth", crate::HostLimits::default()).await;
     let txn = kernel.test_txn().await;
-    let reference = |name: &str| Scalar::from(TCRef::Id(name.parse().unwrap()));
     let op = OpDef::Post(vec![
         (
             "callback".parse().unwrap(),
@@ -446,10 +590,9 @@ async fn captured_operation_must_fit_before_a_dependent_can_read_it() {
 }
 
 #[tokio::test]
-async fn graph_waves_retain_repeated_inputs_and_move_provider_results() {
-    let kernel = test_kernel("borrowed-graph-waves", crate::HostLimits::default()).await;
+async fn graph_retains_repeated_inputs_and_moves_provider_results() {
+    let kernel = test_kernel("borrowed-graph-inputs", crate::HostLimits::default()).await;
     let txn = kernel.test_txn().await;
-    let reference = |name: &str| Scalar::from(TCRef::Id(name.parse().unwrap()));
     let op = OpDef::Post(vec![
         ("left".parse().unwrap(), reference("$input")),
         ("right".parse().unwrap(), reference("$input")),

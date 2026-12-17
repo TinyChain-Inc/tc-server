@@ -12,42 +12,149 @@ use crate::txn::TransactionOutcome;
 
 #[test]
 fn replica_put_requires_a_canonical_digest() {
-    let replica = crate::replication::Replica {
-        endpoint: "http://localhost".into(),
-        host: "/host".into(),
-        actor_id: "replica".into(),
-        algorithm: rjwt::AlgKind::Falcon512,
-        public_key_b64: "key".into(),
-    };
+    let replica = crate::replication::test_replica("peer");
 
     let digest = [0xab; 32];
-    let crate::State::Tuple(mut fields) = replica_put_state(&replica, digest) else {
+    let crate::State::Tuple(mut fields) = replica.put_state(digest) else {
         panic!("expected replica fields");
     };
 
-    assert_eq!(
-        replica_value(crate::State::Tuple(fields.clone()))
-            .unwrap()
-            .4,
-        digest
+    let (normalized, decoded) = crate::replication::Replica::from_put(
+        "HTTP://REPLICA.INVALID:80/".to_string(),
+        crate::State::Tuple(fields.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(normalized, replica);
+    assert_eq!(decoded, digest);
+
+    assert!(
+        crate::replication::Replica::from_put(
+            "https://example.com/extra".to_string(),
+            crate::State::Tuple(fields.clone()),
+        )
+        .is_err()
     );
 
     fields[4] = tc_value::Value::from("AB".repeat(32)).into();
-    let error = replica_value(crate::State::Tuple(fields)).unwrap_err();
+    let error = crate::replication::Replica::from_put(
+        replica.endpoint().to_owned(),
+        crate::State::Tuple(fields),
+    )
+    .unwrap_err();
+
     assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+}
+
+#[cfg(feature = "http-client")]
+#[tokio::test]
+async fn convergence_cannot_restore_a_removed_or_evicted_peer() {
+    struct Gateway;
+
+    crate::test_gateway::delegate_rpc!(crate, Gateway, crate::LocalGateway);
+
+    #[async_trait::async_trait]
+    impl crate::replication::ClusterGateway for Gateway {
+        async fn write(
+            &self,
+            peer: &str,
+            _: &str,
+            _: &crate::TxnHandle,
+            _: &pathlink::Link,
+            key: Scalar,
+            value: Option<crate::State>,
+        ) -> TCResult<()> {
+            if value.is_none() {
+                assert_eq!(replica_key(None, key)?.as_deref(), Some("http://z.invalid"));
+                return Ok(());
+            }
+
+            assert_ne!(replica_key(None, key)?.as_deref(), Some("http://z.invalid"));
+            if peer == "http://z.invalid" {
+                Err(TCError::bad_gateway(peer))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn decide_resource(
+            &self,
+            _: &str,
+            _: &str,
+            _: &crate::TxnHandle,
+            _: &pathlink::PathBuf,
+            _: TransactionOutcome,
+        ) -> TCResult<()> {
+            unreachable!()
+        }
+    }
+
+    let kernel = crate::kernel::open_at_with_gateway(
+        crate::txn::test_path("convergence"),
+        Duration::from_secs(3),
+        false,
+        Arc::new(Gateway),
+    )
+    .await
+    .unwrap();
+
+    let root = kernel.test_libraries();
+    let txn = kernel.test_txn().await.with_claims(vec![crate::Claim::new(
+        replicas_link(root.path()),
+        umask::USER_WRITE,
+    )]);
+
+    let (txn, call) = root.enter(&txn).await.unwrap();
+    let hash = root.state().hash(&txn).await.unwrap();
+    for name in ["a", "b", "z"] {
+        let peer = crate::replication::test_replica(name);
+        let replica = crate::replication::Replica::new(
+            format!("http://{name}.invalid"),
+            peer.host().clone(),
+            name.to_owned(),
+            peer.verifying_key().clone(),
+        )
+        .unwrap();
+
+        root.add_replica(&txn, replica).await.unwrap();
+    }
+
+    let original = root.replicas(txn.id()).await.unwrap();
+    root.announce_replicas(&txn, original.clone(), hash)
+        .await
+        .unwrap();
+
+    assert_eq!(root.replicas(txn.id()).await.unwrap(), original[..2]);
+
+    let error = root
+        .announce_replicas(&txn, original, hash)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    drop(call);
+    root.rollback(&txn.id()).await.unwrap();
+    drop(txn);
+    kernel.shutdown().await;
 }
 
 #[derive(Clone)]
 struct Application {
-    block: bool,
+    release: Option<Arc<Notify>>,
     entered: Arc<Notify>,
+    finish_at: Option<crate::Deadline>,
 }
 
 impl Application {
     async fn apply(&self) -> TCResult<()> {
         self.entered.notify_one();
-        if self.block {
-            std::future::pending().await
+        if let Some(deadline) = self.finish_at {
+            // Simulate a synchronous storage call completing late in a single poll.
+            std::thread::sleep(deadline.remaining());
+            Ok(())
+        } else if let Some(release) = &self.release {
+            release.notified().await;
+            Ok(())
         } else {
             Err(TCError::internal("injected local application failure")
                 .consume("injected retained cause"))
@@ -66,6 +173,69 @@ impl Transact for Application {
 
     async fn finalize(&self, _: &TxnId) -> TCResult<()> {
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn started_local_commit_holds_admission_after_delivery_stops() {
+    for fail_sibling in [true, false] {
+        let kernel = crate::txn::test_kernel("decision-drain").await;
+        let root = kernel.test_libraries();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let cluster = Cluster::new(
+            root.path.clone(),
+            Application {
+                entered: entered.clone(),
+                release: Some(release.clone()),
+                finish_at: None,
+            },
+            root.protocol.clone(),
+            root.gateway.clone(),
+        );
+
+        let txn = kernel.test_txn().await;
+        cluster.claim(&txn).await.unwrap();
+        txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
+        let admission = kernel.admit_projection(txn.deadline()).await.unwrap();
+        let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let txn = txn.restrict_deadline(crate::Deadline::after(Duration::from_millis(250)));
+        let result = kernel
+            .run_mutation(txn, (held, admission), move |txn| async move {
+                let deliveries = BTreeSet::from([false, true]);
+                let (cluster, txn, entered) = (&cluster, &txn, &entered);
+                crate::replication::deliver_all(&deliveries, |sibling| async move {
+                    if !sibling {
+                        return cluster.decide(txn, TransactionOutcome::Commit).await;
+                    }
+
+                    entered.notified().await;
+                    if fail_sibling {
+                        Err(TCError::bad_gateway("sibling failed"))
+                    } else {
+                        std::future::pending().await
+                    }
+                })
+                .await
+            })
+            .await;
+
+        let error = result.err().expect("delivery failed");
+        assert_eq!(
+            error.code(),
+            if fail_sibling {
+                tc_error::ErrorKind::BadGateway
+            } else {
+                tc_error::ErrorKind::Unavailable
+            }
+        );
+
+        let mut shutdown = std::pin::pin!(kernel.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert!(futures::poll!(&mut dropped).is_pending());
+        release.notify_one();
+        shutdown.await;
+        dropped.await.unwrap_err();
     }
 }
 
@@ -98,25 +268,14 @@ async fn a_failed_replica_decision_drops_pending_delivery_before_applying_locall
 
     #[async_trait::async_trait]
     impl crate::replication::ClusterGateway for Gateway {
-        async fn put(
+        async fn write(
             &self,
             _: &str,
             _: &str,
             _: &crate::TxnHandle,
             _: &pathlink::Link,
             _: Scalar,
-            _: crate::State,
-        ) -> TCResult<()> {
-            panic!("expected a decision")
-        }
-
-        async fn delete(
-            &self,
-            _: &str,
-            _: &str,
-            _: &crate::TxnHandle,
-            _: &pathlink::Link,
-            _: Scalar,
+            _: Option<crate::State>,
         ) -> TCResult<()> {
             panic!("expected a decision")
         }
@@ -129,7 +288,7 @@ async fn a_failed_replica_decision_drops_pending_delivery_before_applying_locall
             _: &pathlink::PathBuf,
             _: TransactionOutcome,
         ) -> TCResult<()> {
-            if peer == "http://pending.invalid" {
+            if peer == "http://a-pending.invalid" {
                 let _pending = self.pending.lock().take().unwrap();
                 self.started.notify_one();
                 std::future::pending().await
@@ -158,17 +317,17 @@ async fn a_failed_replica_decision_drops_pending_delivery_before_applying_locall
         pending: parking_lot::Mutex::new(Some(pending)),
     });
 
-    let replicas = ["http://pending.invalid", "http://failed.invalid"].map(|endpoint| {
+    let replicas = ["http://a-pending.invalid", "http://b-failed.invalid"].map(|endpoint| {
         let key = original.protocol.verifying_key();
         (
             endpoint.into(),
-            crate::replication::Replica {
-                endpoint: endpoint.into(),
-                host: original.protocol.host().to_string(),
-                actor_id: original.protocol.actor_id().into(),
-                algorithm: key.alg(),
-                public_key_b64: base64::engine::general_purpose::STANDARD.encode(key.to_bytes()),
-            },
+            crate::replication::Replica::new(
+                endpoint.into(),
+                original.protocol.host().clone(),
+                original.protocol.actor_id().into(),
+                key,
+            )
+            .unwrap(),
         )
     });
 
@@ -177,21 +336,20 @@ async fn a_failed_replica_decision_drops_pending_delivery_before_applying_locall
         ObserveCommit(Arc::clone(&entered)),
         Arc::clone(&original.protocol),
         gateway.clone(),
-        replicas,
+        replicas.into(),
     );
-
-    cluster.claim(&txn).await.unwrap();
-    txn.lock_coordinator(TransactionOutcome::Commit, false)
-        .unwrap();
 
     let ordinary = [
         txn.admit_outbound().await.unwrap(),
         txn.admit_outbound().await.unwrap(),
     ];
 
+    cluster.claim(&txn).await.unwrap();
+    txn.lock_coordinator(TransactionOutcome::Commit).unwrap();
+
     let mut decision = Box::pin(cluster.decide(&txn, TransactionOutcome::Commit));
     assert!(futures::poll!(&mut decision).is_pending());
-    assert!(gateway.pending.lock().is_some());
+    assert!(gateway.pending.lock().is_none());
     drop(ordinary);
 
     let error = tokio::time::timeout(Duration::from_secs(2), decision)
@@ -212,7 +370,7 @@ fn local_integrity_failures_terminate_before_reuse() {
             let kernel = crate::txn::test_kernel("local-integrity").await;
             let txn = kernel.test_txn().await;
             if case.starts_with("storage") {
-                let dir = txn.subcontext_unique().context().await.unwrap();
+                let dir = txn.create_dir().await.unwrap();
                 let schema = TensorSchema::new(
                     tc_value::NumberType::Float(number_general::FloatType::F64),
                     vec![4].into(),
@@ -243,13 +401,13 @@ fn local_integrity_failures_terminate_before_reuse() {
 
                     let target = tc_value::ValueType::None.path().to_string();
                     let request = kernel
-                        .begin_request(tc_ir::Method::Get, &target, true, None)
+                        .begin_request(tc_ir::Method::Get, &target, None)
                         .await
                         .unwrap();
 
                     let state = crate::State::from(tc_collection::Collection::Tensor(tensor));
-                    let response = crate::http::native_state_response(
-                        request.into_response(state),
+                    let response = crate::http::request_response(
+                        Some(request.into_response(state)),
                         crate::http_body::Format::Json,
                     )
                     .await
@@ -273,13 +431,17 @@ fn local_integrity_failures_terminate_before_reuse() {
                 panic!("corruption was returned without host termination");
             }
 
+            let finish_at = (case == "rollback-ready-timeout")
+                .then(|| crate::Deadline::after(Duration::from_millis(250)));
+
             let original = kernel.test_libraries();
             let entered = Arc::new(Notify::new());
             let cluster = Cluster::new(
                 original.path.clone(),
                 Application {
-                    block: case.ends_with("cancel"),
+                    release: (!case.ends_with("error")).then(|| Arc::new(Notify::new())),
                     entered: entered.clone(),
+                    finish_at,
                 },
                 original.protocol.clone(),
                 original.gateway.clone(),
@@ -292,18 +454,21 @@ fn local_integrity_failures_terminate_before_reuse() {
             };
 
             cluster.claim(&txn).await.unwrap();
-            txn.lock_coordinator(outcome, false).unwrap();
-            let mut decision = Box::pin(cluster.decide(&txn, outcome));
-            if case.ends_with("cancel") {
-                tokio::select! {
-                    _ = entered.notified() => {},
-                    result = &mut decision => panic!("application did not block: {result:?}"),
-                }
+            txn.lock_coordinator(outcome).unwrap();
+            let txn = match finish_at {
+                Some(deadline) => txn.restrict_deadline(deadline),
+                None => txn,
+            };
 
-                drop(decision);
-            } else {
-                let _ = decision.await;
+            if case.ends_with("interrupt") {
+                // Tear down the runtime while the host-owned application is pending.
+                tokio::select! {
+                    _ = entered.notified() => return,
+                    _ = cluster.decide(&txn, outcome) => panic!("application did not block"),
+                }
             }
+
+            let _ = cluster.decide(&txn, outcome).await;
 
             panic!("uncertain application did not terminate");
         });
@@ -314,8 +479,10 @@ fn local_integrity_failures_terminate_before_reuse() {
     for case in [
         "commit-error",
         "rollback-error",
-        "commit-cancel",
-        "rollback-cancel",
+        "commit-timeout",
+        "rollback-timeout",
+        "rollback-ready-timeout",
+        "commit-interrupt",
         "storage-read",
         "storage-lazy",
         #[cfg(feature = "http-server")]
@@ -355,8 +522,10 @@ fn local_integrity_failures_terminate_before_reuse() {
         assert!(
             diagnostic.contains(if case.starts_with("storage") {
                 "live storage integrity failure"
-            } else if case.ends_with("cancel") {
+            } else if case.ends_with("interrupt") {
                 "local transaction application interrupted"
+            } else if case.ends_with("timeout") {
+                "local transaction application failed"
             } else {
                 "injected local application failure"
             }),

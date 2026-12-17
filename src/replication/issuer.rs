@@ -1,23 +1,40 @@
+use std::sync::Arc;
+
 use aes_gcm_siv::{Aes256GcmSiv, Key, KeyInit};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use destream::{de, en};
 use futures::StreamExt;
-use tc_error::TCError;
+use tc_error::{TCError, TCResult};
 use tc_ir::TxnId;
-#[cfg(feature = "http-client")]
-use umask::USER_EXEC;
+use tc_value::Value;
 
-#[cfg(feature = "http-client")]
-use crate::Claim;
-use crate::auth::{Actor, KeyringActorResolver};
 use super::{
     Replica,
     crypto::{decrypt, encrypt_with_key},
 };
+use crate::auth::{Actor, AuthContext, KeyringActorResolver, RjwtTokenVerifier};
 
 const MAX_BOOTSTRAP_MESSAGE_BYTES: usize = 1024 * 1024;
 
-pub fn parse_psk_keys(values: &[String]) -> tc_error::TCResult<Vec<Key<Aes256GcmSiv>>> {
+type EncryptedMessage = (Arc<[u8]>, Arc<[u8]>);
+
+pub(crate) fn encrypted_body(nonce: Vec<u8>, ciphertext: Vec<u8>) -> Value {
+    Value::Tuple(vec![nonce.into(), ciphertext.into()])
+}
+
+pub(crate) fn encrypted_fields(value: Value) -> TCResult<EncryptedMessage> {
+    if let Value::Tuple(fields) = value
+        && let Ok([Value::Bytes(nonce), Value::Bytes(ciphertext)]) = <[Value; 2]>::try_from(fields)
+    {
+        Ok((nonce, ciphertext))
+    } else {
+        Err(TCError::bad_request(
+            "expected an encrypted nonce and ciphertext",
+        ))
+    }
+}
+
+pub(crate) fn parse_psk_keys(values: &[String]) -> tc_error::TCResult<Vec<Key<Aes256GcmSiv>>> {
     values
         .iter()
         .map(|value| {
@@ -32,21 +49,14 @@ pub fn parse_psk_keys(values: &[String]) -> tc_error::TCResult<Vec<Key<Aes256Gcm
         .collect()
 }
 
-pub struct ReplicationIssuer {
+pub(crate) struct ReplicationIssuer {
     authority: std::sync::Arc<crate::ProtocolAuthority>,
     keys: Vec<Key<Aes256GcmSiv>>,
     keyring: KeyringActorResolver,
 }
 
 impl ReplicationIssuer {
-    pub fn local(
-        authority: &crate::ProtocolAuthority,
-        keyring: KeyringActorResolver,
-    ) -> tc_error::TCResult<Self> {
-        Self::new(std::sync::Arc::new(authority.clone()), Vec::new(), keyring)
-    }
-
-    pub fn new(
+    pub(crate) fn new(
         authority: std::sync::Arc<crate::ProtocolAuthority>,
         keys: Vec<Key<Aes256GcmSiv>>,
         keyring: KeyringActorResolver,
@@ -67,36 +77,42 @@ impl ReplicationIssuer {
 
     #[cfg(any(feature = "http-client", test))]
     pub(crate) fn self_identity(&self, endpoint: String) -> tc_error::TCResult<Replica> {
-        let public_key_b64 = BASE64.encode(self.authority.verifying_key().to_bytes());
-        Ok(Replica {
+        Replica::new(
             endpoint,
-            host: self.authority.host().to_string(),
-            actor_id: self.authority.actor_id().to_string(),
-            algorithm: self.authority.verifying_key().alg(),
-            public_key_b64,
-        })
+            self.authority.host().clone(),
+            self.authority.actor_id().to_owned(),
+            self.authority.verifying_key(),
+        )
     }
 
     pub(crate) fn register_peer_identity(&self, identity: &Replica) -> tc_error::TCResult<()> {
-        let actor_id = identity.actor_id.trim();
-        if actor_id.is_empty() {
-            return Err(TCError::bad_request("peer actor_id must not be empty"));
-        }
+        let actor = Actor::with_verifying_key(
+            identity.actor_id().to_owned(),
+            identity.verifying_key().clone(),
+        );
 
-        let key_bytes = BASE64
-            .decode(identity.public_key_b64.trim())
-            .map_err(|err| TCError::bad_request(format!("invalid peer public_key_b64: {err}")))?;
-        let verifying_key =
-            crate::auth::verifying_key_from_bytes(identity.algorithm, key_bytes.as_slice())
-                .map_err(|err| {
-                    TCError::bad_request(format!("invalid peer public key bytes: {err}"))
-                })?;
+        self.keyring.insert(identity.host().clone(), actor)
+    }
 
-        let host = identity.host.parse().map_err(|error| {
-            TCError::bad_request(format!("invalid peer host identity: {error}"))
-        })?;
-        let actor = Actor::with_verifying_key(actor_id.to_string(), verifying_key);
-        self.keyring.insert(host, actor)
+    // Isolate candidate keys until the transaction accepts the signed role and host policy.
+    async fn verify_peer(&self, peer: &Replica, token: String) -> tc_error::TCResult<AuthContext> {
+        let keys = KeyringActorResolver::default();
+        keys.insert(
+            peer.host().clone(),
+            Actor::with_verifying_key(peer.actor_id().to_owned(), peer.verifying_key().clone()),
+        )?;
+
+        keys.insert(
+            self.authority.host().clone(),
+            Actor::with_verifying_key(
+                self.authority.actor_id().to_owned(),
+                self.authority.verifying_key(),
+            ),
+        )?;
+
+        RjwtTokenVerifier::new(std::sync::Arc::new(keys))
+            .verify(token)
+            .await
     }
 
     fn decrypt_with_key(
@@ -119,7 +135,7 @@ impl ReplicationIssuer {
         txn_id: TxnId,
         nonce: &[u8],
         ciphertext: &[u8],
-    ) -> tc_error::TCResult<(pathlink::Link, Key<Aes256GcmSiv>, String, Replica)> {
+    ) -> tc_error::TCResult<(pathlink::Link, Key<Aes256GcmSiv>, Replica, AuthContext)> {
         let (payload, key) = self.decrypt_with_key(nonce, ciphertext)?;
         let (resource, received_txn_id, endpoint, host, actor_id, algorithm, public_key_b64, token): (
             String,
@@ -143,33 +159,22 @@ impl ReplicationIssuer {
         let resource: pathlink::Link = resource.parse().map_err(|error| {
             TCError::bad_request(format!("invalid bootstrap resource: {error}"))
         })?;
-        if !matches!(
-            resource.path().first().map(pathlink::PathSegment::as_str),
-            Some("lib" | "class" | "service")
-        ) {
+
+        if resource.host().is_some() || crate::uri::application_root(&resource).is_none() {
             return Err(TCError::bad_request(
                 "bootstrap must name an application Cluster",
             ));
         }
 
-        let peer = Replica {
-            endpoint,
-            host,
-            actor_id,
-            algorithm: algorithm
-                .parse()
-                .map_err(|error: rjwt::Error| TCError::bad_request(error.to_string()))?,
-            public_key_b64,
-        };
+        let peer = Replica::from_wire(endpoint, host, actor_id, algorithm, public_key_b64)?;
 
-        self.register_peer_identity(&peer)?;
-
-        Ok((resource, key, token, peer))
+        let auth = self.verify_peer(&peer, token).await?;
+        Ok((resource, key, peer, auth))
     }
 
     pub(crate) async fn seal_response(
         &self,
-        token: String,
+        token: &str,
         state_hash: [u8; 32],
         key: &Key<Aes256GcmSiv>,
     ) -> tc_error::TCResult<(Vec<u8>, Vec<u8>)> {
@@ -187,39 +192,33 @@ impl ReplicationIssuer {
     }
 
     #[cfg(feature = "http-client")]
-    pub(crate) async fn bootstrap_requests(
-        &self,
+    pub(crate) async fn bootstrap_requests<'a>(
+        &'a self,
         txn_id: TxnId,
-        expires: std::time::SystemTime,
+        owner: &crate::auth::SignedToken,
         resource: &pathlink::Link,
         identity: &Replica,
-    ) -> tc_error::TCResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        // The joining host owns the transaction; the seed adds resource leadership.
-        let grants = crate::auth::wire_claim(Claim::new(
-            crate::uri::transaction_path(txn_id)
-                .parse()
-                .expect("transaction path"),
-            USER_EXEC,
-        ));
-
-        let signed = self.authority.sign_until(expires, grants)?;
+    ) -> TCResult<impl Iterator<Item = TCResult<(Vec<u8>, Vec<u8>)>> + use<'a>> {
+        if self.keys.is_empty() {
+            return Err(TCError::bad_gateway("bootstrap has no configured PSK"));
+        }
 
         let request = (
             resource.to_string(),
             txn_id.to_string(),
-            identity.endpoint.clone(),
-            identity.host.clone(),
-            identity.actor_id.clone(),
-            identity.algorithm.name().to_string(),
-            identity.public_key_b64.clone(),
-            signed.into_jwt(),
+            identity.endpoint().to_owned(),
+            identity.host().to_string(),
+            identity.actor_id().to_owned(),
+            identity.verifying_key().alg().name().to_string(),
+            BASE64.encode(identity.verifying_key().to_bytes()),
+            owner.jwt(),
         );
 
         let request = encode_message(&request).await?;
-        self.keys
+        Ok(self
+            .keys
             .iter()
-            .map(|key| encrypt_with_key(&request, key))
-            .collect()
+            .map(move |key| encrypt_with_key(&request, key)))
     }
 
     #[cfg(feature = "http-client")]
@@ -228,7 +227,7 @@ impl ReplicationIssuer {
         endpoint: String,
         nonce: &[u8],
         ciphertext: &[u8],
-    ) -> tc_error::TCResult<crate::cluster::BootstrapSession> {
+    ) -> tc_error::TCResult<(Replica, AuthContext, [u8; 32])> {
         let (response, _) = self.decrypt_with_key(nonce, ciphertext)?;
         let (token, host, actor_id, algorithm, public_key_b64, state_hash): (
             String,
@@ -242,25 +241,17 @@ impl ReplicationIssuer {
         let state_hash = super::parse_state_hash(&state_hash)
             .ok_or_else(|| TCError::bad_gateway("invalid bootstrap state hash"))?;
 
-        let replica = Replica {
-            endpoint,
-            host,
-            actor_id,
-            algorithm: algorithm
-                .parse()
-                .map_err(|error: rjwt::Error| TCError::bad_gateway(error.to_string()))?,
-            public_key_b64,
-        };
-        self.register_peer_identity(&replica)?;
-        Ok(crate::cluster::BootstrapSession::new(
-            token, replica, state_hash,
-        ))
+        let replica = Replica::from_wire(endpoint, host, actor_id, algorithm, public_key_b64)
+            .map_err(TCError::bad_gateway)?;
+
+        let auth = self.verify_peer(&replica, token).await?;
+        Ok((replica, auth, state_hash))
     }
 }
 
-async fn encode_message<T>(value: &T) -> tc_error::TCResult<Vec<u8>>
+async fn encode_message<'en, T>(value: &'en T) -> tc_error::TCResult<Vec<u8>>
 where
-    T: for<'en> en::ToStream<'en>,
+    T: en::ToStream<'en>,
 {
     let encode_error = |error| TCError::internal(format!("encode bootstrap message: {error}"));
     let mut stream = destream_json::encode(value).map_err(encode_error)?;

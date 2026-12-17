@@ -1,7 +1,5 @@
 use freqfs::Cache;
-use tc_collection::{
-    Collection, StorageContext, btree::BTreeColumnSchema, collection::CollectionSchema,
-};
+use tc_collection::{Collection, btree::BTreeColumnSchema, collection::CollectionSchema};
 use tc_ir::{Public, Scalar, Transact};
 use tc_value::{NumberType, Value, ValueType};
 
@@ -20,19 +18,20 @@ fn native_history_can_exceed_the_application_body_limit_and_reopen() {
         let txn_id = tc_ir::TxnId::from_parts(tc_ir::NetworkTime::from_nanos(1), 1);
         std::fs::create_dir_all(&path).unwrap();
         let name = format!("{txn_id}.chain_block");
+        let limit = super::MAX_APPLICATION_BLOCK_BYTES as usize;
+        // Escaped quotes expand beyond the application limit while the native value fits.
         let value = ApplicationBlock::Chain(tc_chain::ChainFile::Transaction {
             id: txn_id,
             records: vec![tc_chain::MutationRecord::Put(
-                "/insert".parse().unwrap(),
+                pathlink::PathBuf::new(),
                 Scalar::default(),
                 Box::new(tc_chain::StoredValue::Scalar(Scalar::from(Value::String(
-                    "\u{0001}".repeat(11 * 1024 * 1024),
+                    "\"".repeat(limit / 2),
                 )))),
             )]
             .into(),
         });
 
-        let limit = 64 * 1024 * 1024;
         assert!(value.get_size() < limit);
         // The file composition owns this unpublished fixture, before cache load.
         let mut file = tokio::fs::File::create(path.join(&name)).await.unwrap();
@@ -174,7 +173,7 @@ fn application_membership_stops_at_native_chain_storage() {
         state
             .put(
                 &txn,
-                &["insert".parse().unwrap()],
+                &[],
                 Value::None.into(),
                 crate::State::from(Value::Tuple(vec![1_u64.into()])),
             )
@@ -228,8 +227,7 @@ fn application_membership_stops_at_native_chain_storage() {
 
         Box::pin(chain.recover::<crate::State, _, _>(|id| {
             assert_eq!(id, txn.id());
-            let txn = txn.subcontext_unique();
-            async move { Ok(txn) }
+            std::future::ready(Ok(txn.clone()))
         }))
         .await
         .unwrap();

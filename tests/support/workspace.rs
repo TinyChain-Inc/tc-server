@@ -35,17 +35,11 @@ async fn cleanup_removes_workspaces_through_the_frontier() {
     let workspace = workspace("cleanup-through");
     let older = tc_ir::TxnId::from_parts(tc_ir::NetworkTime::from_nanos(1), 0).with_trace([1; 32]);
     let newer = tc_ir::TxnId::from_parts(tc_ir::NetworkTime::from_nanos(2), 0).with_trace([2; 32]);
-    let nested = workspace
-        .transaction_child(older, &["nested".into()])
-        .await
-        .expect("old transaction");
+    let nested = workspace.create_dir(older).await.expect("old transaction");
 
     nested.sync().await.unwrap();
 
-    let survivor = workspace
-        .transaction_child(newer, &[])
-        .await
-        .expect("new transaction");
+    let survivor = workspace.create_dir(newer).await.expect("new transaction");
 
     assert_eq!(
         workspace

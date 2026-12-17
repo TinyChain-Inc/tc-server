@@ -1,7 +1,9 @@
 use safecast::TryCastFrom;
 use tc_ir::Transact;
 
-use super::{complete, execute, open_at, service_fixture, service_txn, stage_service};
+use super::{
+    complete, execute, open_at, read_history, service_fixture, service_txn, stage_service,
+};
 use crate::{Kernel, Method};
 
 const IDENTITY: &str = "/service/test/tensor/1.0.0";
@@ -56,28 +58,6 @@ async fn read(kernel: &Kernel, txn: &crate::TxnHandle, member: &str, index: u64)
     number.to_string().parse().unwrap()
 }
 
-fn read_history(
-    path: std::path::PathBuf,
-    expected: tc_ir::TxnId,
-) -> std::sync::Arc<Vec<tc_chain::MutationRecord>> {
-    crate::test_runtime::run(move || async move {
-        use freqfs::FileLoad;
-
-        let file = tokio::fs::File::open(&path).await.unwrap();
-        let metadata = file.metadata().await.unwrap();
-        let tc_chain::ChainFile::Transaction { id, records } =
-            tc_chain::ChainFile::load(&path, file, metadata)
-                .await
-                .unwrap()
-        else {
-            panic!("expected transaction history")
-        };
-
-        assert_eq!(id, expected);
-        records
-    })
-}
-
 #[test]
 fn tensor_service_visibility_rollback_and_recovery() {
     let path = crate::txn::test_path("tensor-service-recovery");
@@ -97,7 +77,7 @@ fn tensor_service_visibility_rollback_and_recovery() {
         )
         .await;
 
-        complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+        complete(install, crate::txn::TransactionOutcome::Commit).await;
 
         let older = service_txn(&kernel, &identity).await;
         let pending = service_txn(&kernel, &identity).await;
@@ -108,15 +88,10 @@ fn tensor_service_visibility_rollback_and_recovery() {
             assert_eq!(read(&kernel, &pending, member, 4_096).await, 9);
         }
 
-        complete(
-            &kernel,
-            pending.clone(),
-            crate::txn::TransactionOutcome::Rollback,
-        )
-        .await;
+        complete(pending.clone(), crate::txn::TransactionOutcome::Rollback).await;
 
-        complete(&kernel, pending, crate::txn::TransactionOutcome::Rollback).await;
-        complete(&kernel, older, crate::txn::TransactionOutcome::Commit).await;
+        complete(pending, crate::txn::TransactionOutcome::Rollback).await;
+        complete(older, crate::txn::TransactionOutcome::Commit).await;
 
         let accepted = service_txn(&kernel, &identity).await;
         for member in ["dense", "sparse"] {
@@ -179,19 +154,9 @@ fn tensor_service_visibility_rollback_and_recovery() {
             .unwrap();
         }
 
-        complete(
-            &kernel,
-            accepted.clone(),
-            crate::txn::TransactionOutcome::Commit,
-        )
-        .await;
+        complete(accepted.clone(), crate::txn::TransactionOutcome::Commit).await;
 
-        complete(
-            &kernel,
-            accepted.clone(),
-            crate::txn::TransactionOutcome::Commit,
-        )
-        .await;
+        complete(accepted.clone(), crate::txn::TransactionOutcome::Commit).await;
 
         let zero = service_txn(&kernel, &identity).await;
         write(&kernel, &zero, "sparse", 0, 0).await;
@@ -209,51 +174,48 @@ fn tensor_service_visibility_rollback_and_recovery() {
         .unwrap();
 
         write(&kernel, &zero, "sparse", 4_096, 8).await;
-        complete(
-            &kernel,
-            zero.clone(),
-            crate::txn::TransactionOutcome::Commit,
-        )
-        .await;
+        complete(zero.clone(), crate::txn::TransactionOutcome::Commit).await;
 
         kernel.shutdown().await;
         (accepted.id(), zero.id())
     });
 
     // Restart with the expiry task stopped, retaining the committed Chain records.
-    for member in ["dense", "sparse"] {
-        let wal = path.join(format!(
-            "data/service/test/tensor/1.0.0/.native/{member}/wal/{}.chain_block",
-            committed.0
-        ));
+    let history = path.clone();
+    crate::test_runtime::run(move || async move {
+        for member in ["dense", "sparse"] {
+            let wal = history.join(format!(
+                "data/service/test/tensor/1.0.0/.native/{member}/wal/{}.chain_block",
+                committed.0
+            ));
 
-        let accepted = read_history(wal, committed.0);
-        assert_eq!(accepted.len(), 4, "only owner-bound writes enter history");
-        let expected_key = tc_ir::Scalar::opt_cast_from(selection(4_095, 4_097)).unwrap();
+            let accepted = read_history(wal).await;
+            assert_eq!(accepted.len(), 4, "only owner-bound writes enter history");
+            let expected_key = tc_ir::Scalar::opt_cast_from(selection(4_095, 4_097)).unwrap();
 
-        assert!(accepted.iter().any(|record| {
-            matches!(record, tc_chain::MutationRecord::Put(_, key, value)
-                if key == &expected_key && matches!(value.as_ref(), tc_chain::StoredValue::Scalar(value)
-                    if value == &tc_ir::Scalar::from(tc_value::Value::from(8u64))))
-        }));
-
-        if member == "sparse" {
-            let zero = read_history(
-                path.join(format!(
-                    "data/service/test/tensor/1.0.0/.native/{member}/wal/{}.chain_block",
-                    committed.1
-                )),
-                committed.1,
-            );
-
-            assert_eq!(zero.len(), 3);
-            assert!(zero.iter().any(|record| {
+            assert!(accepted.iter().any(|record| {
                 matches!(record, tc_chain::MutationRecord::Put(_, key, value)
                     if key == &expected_key && matches!(value.as_ref(), tc_chain::StoredValue::Scalar(value)
-                        if value == &tc_ir::Scalar::from(tc_value::Value::from(0u64))))
+                        if value == &tc_ir::Scalar::from(tc_value::Value::from(8u64))))
             }));
+
+            if member == "sparse" {
+                let zero = read_history(history.join(format!(
+                    "data/service/test/tensor/1.0.0/.native/{member}/wal/{}.chain_block",
+                    committed.1
+                )))
+                .await;
+
+                assert_eq!(zero.len(), 3);
+
+                assert!(zero.iter().any(|record| {
+                    matches!(record, tc_chain::MutationRecord::Put(_, key, value)
+                        if key == &expected_key && matches!(value.as_ref(), tc_chain::StoredValue::Scalar(value)
+                            if value == &tc_ir::Scalar::from(tc_value::Value::from(0u64))))
+                }));
+            }
         }
-    }
+    });
 
     for finalize in [true, false] {
         let reopened = path.clone();
@@ -272,7 +234,7 @@ fn tensor_service_visibility_rollback_and_recovery() {
                 assert_eq!(read(&kernel, &txn, member, 4_096).await, 8);
             }
 
-            complete(&kernel, txn.clone(), crate::txn::TransactionOutcome::Commit).await;
+            complete(txn.clone(), crate::txn::TransactionOutcome::Commit).await;
             if finalize {
                 kernel.test_services().finalize(&txn.id()).await.unwrap();
             }
@@ -308,12 +270,7 @@ fn tensor_service_committed_replay_survives_process_abort() {
             )
             .await;
 
-            complete(
-                &kernel,
-                install.clone(),
-                crate::txn::TransactionOutcome::Commit,
-            )
-            .await;
+            complete(install.clone(), crate::txn::TransactionOutcome::Commit).await;
 
             // Publish initialization before arming the save observer, so only
             // committed canonical mutation is counted at the failure boundary.
@@ -338,12 +295,7 @@ fn tensor_service_committed_replay_survives_process_abort() {
                 write(&kernel, &accepted, member, 4_096, 11).await;
             }
 
-            complete(
-                &kernel,
-                accepted.clone(),
-                crate::txn::TransactionOutcome::Commit,
-            )
-            .await;
+            complete(accepted.clone(), crate::txn::TransactionOutcome::Commit).await;
 
             let newer = service_txn(&kernel, &identity).await;
             for member in members {
@@ -351,7 +303,7 @@ fn tensor_service_committed_replay_survives_process_abort() {
                 write(&kernel, &newer, member, 4_096, 11).await;
             }
 
-            complete(&kernel, newer, crate::txn::TransactionOutcome::Commit).await;
+            complete(newer, crate::txn::TransactionOutcome::Commit).await;
 
             if mode != "abort" {
                 std::fs::write(path.join("abort-ready"), accepted.id().to_string()).unwrap();
@@ -429,17 +381,6 @@ fn tensor_service_committed_replay_survives_process_abort() {
             &["dense", "sparse"][..]
         };
 
-        for member in members {
-            let bytes = std::fs::read(path.join(format!(
-                "data/service/test/tensor/1.0.0/.native/{member}/wal/{id}.chain_block"
-            )))
-            .unwrap();
-
-            let wal: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
-            assert_eq!(wal[0], "transaction");
-            assert_eq!(wal[1], id);
-        }
-
         if mode != "abort" {
             let saved: usize = std::fs::read_to_string(path.join("saved-before-failure"))
                 .unwrap()
@@ -451,6 +392,14 @@ fn tensor_service_committed_replay_survives_process_abort() {
 
         let reopened = path.clone();
         crate::test_runtime::run(move || async move {
+            for member in members {
+                let wal = reopened.join(format!(
+                    "data/service/test/tensor/1.0.0/.native/{member}/wal/{id}.chain_block"
+                ));
+
+                assert!(!read_history(wal).await.is_empty());
+            }
+
             let kernel = open_at(reopened, std::time::Duration::from_secs(600), false)
                 .await
                 .unwrap();
@@ -461,7 +410,7 @@ fn tensor_service_committed_replay_survives_process_abort() {
                 assert_eq!(read(&kernel, &txn, member, 0).await, 12);
             }
 
-            complete(&kernel, txn.clone(), crate::txn::TransactionOutcome::Commit).await;
+            complete(txn.clone(), crate::txn::TransactionOutcome::Commit).await;
             kernel.test_services().finalize(&txn.id()).await.unwrap();
             kernel.shutdown().await;
         });
@@ -490,7 +439,7 @@ fn tensor_service_concurrent_writes_and_cancelled_stream_release() {
         )
         .await;
 
-        complete(&kernel, install, crate::txn::TransactionOutcome::Commit).await;
+        complete(install, crate::txn::TransactionOutcome::Commit).await;
         for member in ["dense", "sparse"] {
             let txn = service_txn(&kernel, &identity).await;
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -566,7 +515,7 @@ fn tensor_service_concurrent_writes_and_cancelled_stream_release() {
             .expect("cancelled request and stream release permits");
 
             assert_eq!(read(&kernel, &txn, member, 0).await, 6);
-            complete(&kernel, txn, crate::txn::TransactionOutcome::Commit).await;
+            complete(txn, crate::txn::TransactionOutcome::Commit).await;
         }
 
         kernel.shutdown().await;

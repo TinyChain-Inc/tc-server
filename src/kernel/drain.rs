@@ -26,13 +26,7 @@ impl Drain {
 
     pub(super) fn admit(&self) -> TCResult<TaskTrackerToken> {
         let requests = self.requests.lock();
-        if requests.is_closed() {
-            return Err(TCError::new(
-                ErrorKind::Unavailable,
-                "host is shutting down",
-            ));
-        }
-
+        self.check_running()?;
         Ok(requests.token())
     }
 
@@ -44,6 +38,17 @@ impl Drain {
         }
 
         self.stopping.cancel();
+    }
+
+    pub(super) fn check_running(&self) -> TCResult<()> {
+        if self.is_stopping() {
+            return Err(TCError::new(
+                ErrorKind::Unavailable,
+                "host is shutting down",
+            ));
+        }
+
+        Ok(())
     }
 
     pub(super) fn is_stopping(&self) -> bool {

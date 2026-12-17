@@ -1,186 +1,475 @@
 use std::{
-    borrow::Cow,
     cell::Cell,
-    sync::{Arc, Mutex},
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll, Waker},
 };
 
 use futures::{
-    Stream, StreamExt, TryStreamExt,
+    Stream, StreamExt,
     stream::{self, BoxStream},
 };
-use tc_collection::{
-    CollectionType,
-    collection::CollectionSchema,
-    projection::{CollectionProjection, CollectionStream},
-};
 use tc_error::{TCError, TCResult};
-use tc_state::StateView;
-use tokio::sync::Notify;
+use tc_ir::TxnId;
+use tc_state::{StateNode, StateView};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{Deadline, State, TxnHandle};
-use super::{Kernel, ResponsePermit};
+use super::{drain::Drain, request::Admission};
+use crate::{
+    Deadline, State, TxnHandle,
+    txn::{
+        TxnServer,
+        server::{Expire, ResultRegistration},
+    },
+};
 
-/// A terminal result and the read scope shared by its retained collection members.
-pub struct BoundResponse {
+/// A terminal result that still holds admission for response encoding.
+pub(crate) struct BoundResponse {
     state: State,
-    scope: Arc<Scope>,
-}
-
-struct Scope {
-    kernel: Kernel,
     txn: TxnHandle,
-    projection: Mutex<Projection>,
-    changed: Notify,
+    permit: ResponsePermit,
 }
 
-enum Projection {
-    Pending(Arc<ResponsePermit>),
-    Opening(Arc<ResponsePermit>),
-    Complete,
-    Failed(TCError),
+/// A native result that acquires admission only while it is being read.
+pub struct NativeResponse {
+    slot: Arc<ResultSlot>,
 }
 
-impl Scope {
-    fn phase(&self) -> std::sync::MutexGuard<'_, Projection> {
-        self.projection.lock().expect("projection lock poisoned")
+/// A State node whose retained handle stays in the originating response scope.
+pub type ResponseNode<'a> = StateNode<'a, TxnHandle, NativeResponse>;
+
+struct Payload {
+    state: State,
+    txn: Arc<TxnHandle>,
+}
+
+struct ResultSlot {
+    payload: Mutex<Option<Arc<Payload>>>,
+    scope: Arc<Scope>,
+    registration: OnceLock<ResultRegistration>,
+}
+
+impl ResultSlot {
+    fn server(&self) -> Option<TxnServer> {
+        self.registration.get()?.server()
     }
 
-    fn deadline(&self, phase: &Projection) -> TCResult<Deadline> {
-        match phase {
-            Projection::Pending(_) | Projection::Opening(_) => Ok(self.txn.deadline()),
-            Projection::Complete => Ok(self.txn.expiry_deadline()),
-            Projection::Failed(error) => Err(error.clone()),
-        }
+    fn payload(&self) -> TCResult<Arc<Payload>> {
+        self.scope.deadline()?;
+        let payload = self.payload.lock().expect("result lock poisoned").clone();
+        payload.ok_or_else(|| {
+            self.scope
+                .deadline()
+                .map_or_else(std::convert::identity, |deadline| deadline.revoked())
+        })
     }
 
-    fn check(&self, deadline: Deadline) -> TCResult<()> {
-        self.txn.check_active()?;
-        deadline.check()
-    }
-
-    fn finish(&self, outcome: Projection) -> TCResult<()> {
-        let old = {
-            let mut phase = self.phase();
-            match &*phase {
-                Projection::Failed(error) => return Err(error.clone()),
-                Projection::Complete => return Ok(()),
-                _ => std::mem::replace(&mut *phase, outcome),
-            }
-        };
-
-        drop(old);
-        self.changed.notify_waiters();
-        Ok(())
-    }
-
-    async fn acquire(&self) -> TCResult<(Option<InitialProjection<'_>>, Arc<ResponsePermit>)> {
-        let deadline = self.deadline(&self.phase())?;
-        loop {
-            let changed = self.changed.notified();
-            {
-                let mut phase = self.phase();
-                match &*phase {
-                    Projection::Pending(permit) => {
-                        let permit = Arc::clone(permit);
-                        *phase = Projection::Opening(Arc::clone(&permit));
-                        return Ok((Some(InitialProjection(self)), permit));
-                    }
-                    Projection::Opening(_) => {}
-                    Projection::Complete => break,
-                    Projection::Failed(error) => return Err(error.clone()),
+    async fn acquire(
+        &self,
+    ) -> TCResult<(Option<SemaphorePermit<'_>>, ResponsePermit, Arc<Payload>)> {
+        let (first, deadline) = self.scope.begin().await?;
+        let admitted = async {
+            let server = self.server().ok_or_else(|| deadline.revoked())?;
+            let until = deadline.deadline;
+            let (server, capacity) = match server.resources().try_admit_request(until)? {
+                Some(capacity) => (server, capacity),
+                None => {
+                    revocable_future(server.clone(), None, deadline.clone(), None, async move {
+                        let capacity = server.resources().admit_request(until).await?;
+                        Ok((server, capacity))
+                    })
+                    .await?
                 }
-            }
+            };
 
-            // notify_waiters reaches every Notified created before the state changed.
-            self.check(deadline)?;
-            let wake = deadline.wait(changed).await;
-            self.txn.check_active()?;
-            wake?;
-        }
-
-        self.check(deadline)?;
-        let admission = self.kernel.admit_projection(deadline).await;
-        self.txn.check_active()?;
-        Ok((None, Arc::new(admission?)))
-    }
-
-    async fn open(self: &Arc<Self>, state: Cow<'_, State>) -> TCResult<(StateView, ReadGuard)> {
-        let (first, permit) = self.acquire().await?;
-        let deadline = permit.deadline;
-        let result = async {
-            self.check(deadline)?;
-            deadline
-                .run(self.txn.view(state.into_owned(), deadline))
-                .await
+            deadline.check()?;
+            let payload = self.payload()?;
+            let admission = Arc::new((capacity, deadline.drain.admit()?));
+            let permit = ResponsePermit::new(&server, Some(payload.txn.id()), deadline, admission);
+            Ok((permit, payload))
         }
         .await;
 
-        if first.is_some() {
-            self.finish(match &result {
-                Ok(_) => Projection::Complete,
-                Err(error) => Projection::Failed(error.clone()),
-            })?;
-        }
+        let (permit, payload) =
+            admitted.or_else(|error| self.scope.finish(first.as_ref(), Err(error)))?;
 
-        let view = result?;
-        let guard = ReadGuard {
-            scope: Arc::clone(self),
-            permit,
-        };
-
-        Ok((view, guard))
+        Ok((first, permit, payload))
     }
 }
 
-// If acquisition is cancelled, restore the original admission before waking waiters.
-struct InitialProjection<'a>(&'a Scope);
+impl Expire for ResultSlot {
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.scope.next_deadline()
+    }
 
-impl Drop for InitialProjection<'_> {
-    fn drop(&mut self) {
-        let mut phase = self.0.phase();
-        if let Projection::Opening(permit) = &*phase {
-            *phase = Projection::Pending(Arc::clone(permit));
-            self.0.changed.notify_waiters();
+    fn expire(&self) {
+        if self.scope.outcome.get().is_some() || self.scope.initial.drain.is_stopping() {
+            self.scope.first.close();
         }
+
+        let payload = self.payload.lock().expect("result lock poisoned").take();
+        drop(payload);
+    }
+}
+
+// Lend the source to one poll at a time. Revocation can take a parked source
+// or prevent its return. The registry can release it even if polling stops.
+struct Cursor<S> {
+    parked: Mutex<Option<(Option<S>, Option<Waker>)>>,
+    scope: Option<Arc<Scope>>,
+}
+
+impl<S: Send> Expire for Cursor<S> {
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.scope.as_ref()?.next_deadline()
+    }
+
+    fn expire(&self) {
+        let parked = self.parked.lock().expect("cursor lock poisoned").take();
+        if let Some((_, Some(waker))) = parked {
+            waker.wake();
+        }
+    }
+}
+
+struct Scope {
+    initial: ResponseDeadline,
+    expiry: Deadline,
+    first: Semaphore,
+    outcome: OnceLock<TCResult<()>>,
+}
+
+/// The lifetime of an opened native cursor, including foreign conversion.
+#[derive(Clone)]
+pub struct ResponseDeadline {
+    drain: Arc<Drain>,
+    deadline: Deadline,
+    transaction_expiry: bool,
+}
+
+impl ResponseDeadline {
+    pub(super) fn new(drain: Arc<Drain>, deadline: Deadline, expiry: Option<Deadline>) -> Self {
+        let expiry = expiry.filter(|expiry| expiry.instant() <= deadline.instant());
+        Self {
+            drain,
+            deadline: expiry.unwrap_or(deadline),
+            transaction_expiry: expiry.is_some(),
+        }
+    }
+
+    pub fn instant(&self) -> tokio::time::Instant {
+        self.deadline.instant()
+    }
+
+    fn error(&self) -> TCError {
+        if self.transaction_expiry {
+            TCError::conflict("transaction has expired")
+        } else {
+            self.deadline.exceeded()
+        }
+    }
+
+    pub fn check(&self) -> TCResult<()> {
+        self.drain.check_running()?;
+        if self.deadline.is_expired() {
+            Err(self.error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn revoked(&self) -> TCError {
+        self.check()
+            .err()
+            .unwrap_or_else(|| TCError::conflict("transaction has expired"))
+    }
+
+    fn register(
+        &self,
+        server: &TxnServer,
+        id: Option<TxnId>,
+        extension: Option<Deadline>,
+        source: &Arc<impl Expire + 'static>,
+    ) -> Option<ResultRegistration> {
+        // Register before checking shutdown so the drain cannot miss a late handoff.
+        let timer = server.retain_result(id, self.deadline, extension, source)?;
+        if self.drain.is_stopping() {
+            source.expire();
+            return None;
+        }
+
+        Some(timer)
+    }
+}
+
+/// Retains capacity and registers any stream that takes it over.
+pub(crate) struct ResponsePermit {
+    server: TxnServer,
+    id: Option<TxnId>,
+    deadline: ResponseDeadline,
+    admission: Admission,
+}
+
+impl ResponsePermit {
+    pub(super) fn new(
+        server: &TxnServer,
+        id: Option<TxnId>,
+        deadline: ResponseDeadline,
+        admission: Admission,
+    ) -> Self {
+        Self {
+            server: server.clone(),
+            id,
+            deadline,
+            admission,
+        }
+    }
+
+    pub(crate) fn stream<T: Send + 'static, E: Send + 'static>(
+        self,
+        source: impl Stream<Item = Result<T, E>> + Send + Unpin + 'static,
+        scope_error: impl Fn(TCError) -> E + Send + 'static,
+    ) -> BoxStream<'static, Result<T, E>> {
+        let source = revocable(
+            &self.server,
+            self.id,
+            self.deadline,
+            None,
+            (source, self.admission),
+            |(source, _), cx| {
+                let item = Pin::new(source).poll_next(cx);
+                let keep = matches!(item, Poll::Pending | Poll::Ready(Some(Ok(_))));
+                (item, keep)
+            },
+        );
+
+        stream::unfold(Some((source, scope_error)), |state| async {
+            let (mut source, scope_error) = state?;
+            let item = poll_fn(&mut source)
+                .await
+                .unwrap_or_else(|error| Some(Err(scope_error(error))))?;
+
+            let next = item.is_ok().then_some((source, scope_error));
+            Some((item, next))
+        })
+        .boxed()
+    }
+}
+
+fn revocable<S, F, T>(
+    server: &TxnServer,
+    id: Option<TxnId>,
+    deadline: ResponseDeadline,
+    scope: Option<Arc<Scope>>,
+    source: S,
+    mut poll: F,
+) -> impl FnMut(&mut Context<'_>) -> Poll<TCResult<T>> + Send + 'static + use<S, F, T>
+where
+    S: Send + 'static,
+    F: FnMut(&mut S, &mut Context<'_>) -> (Poll<T>, bool) + Send + 'static,
+{
+    let slot = Arc::new(Cursor {
+        parked: Mutex::new(Some((Some(source), None))),
+        scope,
+    });
+
+    let registration = deadline.register(
+        server,
+        id,
+        slot.scope.as_ref().map(|scope| scope.expiry),
+        &slot,
+    );
+
+    let mut active = Some((slot, registration));
+    move |cx| {
+        let (slot, registration) = active.take().ok_or_else(|| deadline.revoked())?;
+
+        let check = || match slot.scope.as_ref() {
+            Some(scope) => scope.deadline().map(drop),
+            None => deadline.check(),
+        };
+
+        let revoked = || check().err().unwrap_or_else(|| deadline.revoked());
+        check()?;
+
+        let mut source = slot
+            .parked
+            .lock()
+            .expect("cursor lock poisoned")
+            .as_mut()
+            .and_then(|(source, _)| source.take())
+            .ok_or_else(&revoked)?;
+
+        let (item, keep) = poll(&mut source, cx);
+        check()?;
+
+        {
+            let mut guard = slot.parked.lock().expect("cursor lock poisoned");
+            let (parked, waiting) = guard.as_mut().ok_or_else(revoked)?;
+
+            if keep {
+                *parked = Some(source);
+                *waiting = item.is_pending().then(|| cx.waker().clone());
+            }
+        }
+
+        if keep {
+            active = Some((slot, registration));
+        }
+
+        item.map(Ok)
+    }
+}
+
+async fn revocable_future<T>(
+    server: TxnServer,
+    id: Option<TxnId>,
+    deadline: ResponseDeadline,
+    scope: Option<Arc<Scope>>,
+    future: impl Future<Output = TCResult<T>> + Send + 'static,
+) -> TCResult<T> {
+    let read = poll_fn(revocable(
+        &server,
+        id,
+        deadline,
+        scope,
+        Box::pin(future),
+        |future, cx| {
+            let item = future.as_mut().poll(cx);
+            let keep = item.is_pending();
+            (item, keep)
+        },
+    ));
+
+    drop(server);
+    read.await?
+}
+
+impl Scope {
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let outcome = self.outcome.get_or_init(|| Err(self.initial.error()));
+        outcome.is_ok().then(|| self.expiry.instant())
+    }
+
+    fn deadline(&self) -> TCResult<ResponseDeadline> {
+        let deadline = match self.outcome.get() {
+            None => self.initial.clone(),
+            Some(Ok(())) => ResponseDeadline {
+                deadline: self.expiry,
+                transaction_expiry: true,
+                ..self.initial.clone()
+            },
+            Some(Err(error)) => return self.initial.drain.check_running().and(Err(error.clone())),
+        };
+
+        deadline.check().map(|()| deadline)
+    }
+
+    fn publish(&self, first: Option<&SemaphorePermit<'_>>, outcome: TCResult<()>) -> TCResult<()> {
+        if first.is_some() {
+            let check = self.initial.check();
+            let published = self.outcome.set(check.clone().and(outcome)).is_ok();
+            self.first.close();
+            check?;
+            if !published {
+                self.deadline()?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish<T>(&self, first: Option<&SemaphorePermit<'_>>, result: TCResult<T>) -> TCResult<T> {
+        self.publish(first, result.as_ref().map(|_| ()).map_err(Clone::clone))?;
+        result
+    }
+
+    async fn begin(&self) -> TCResult<(Option<SemaphorePermit<'_>>, ResponseDeadline)> {
+        self.initial.drain.check_running()?;
+        if self.outcome.get().is_some() {
+            return Ok((None, self.deadline()?));
+        }
+
+        let acquired = self.initial.deadline.wait(self.first.acquire()).await;
+        let deadline = self.deadline()?;
+        let first = match self.outcome.get() {
+            Some(_) => None,
+            None => acquired?.ok(),
+        };
+
+        Ok((first, deadline))
     }
 }
 
 impl BoundResponse {
-    pub(super) fn new(
-        state: State,
-        txn: TxnHandle,
-        kernel: Kernel,
-        admission: ResponsePermit,
-    ) -> Self {
-        Self {
-            state,
-            scope: Arc::new(Scope {
-                kernel,
-                txn,
-                projection: Mutex::new(Projection::Pending(Arc::new(admission))),
-                changed: Notify::new(),
-            }),
-        }
+    pub(super) fn new(state: State, txn: TxnHandle, permit: ResponsePermit) -> Self {
+        Self { state, txn, permit }
     }
 
-    fn check_metadata(&self) -> TCResult<()> {
-        let deadline = self.scope.deadline(&self.scope.phase())?;
-        if let Err(error) = self.scope.check(deadline) {
-            self.scope.finish(Projection::Failed(error.clone()))?;
-            return Err(error);
-        }
+    /// Hand off the result and release the original request admission.
+    pub(crate) fn into_native(self) -> NativeResponse {
+        let scope = Arc::new(Scope {
+            initial: self.permit.deadline,
+            expiry: self.txn.expiry_deadline(),
+            first: Semaphore::new(1),
+            outcome: OnceLock::new(),
+        });
 
-        Ok(())
+        NativeResponse::new(self.state, Arc::new(self.txn), scope, &self.permit.server)
     }
 
-    /// Inspect immutable collection metadata within the response scope.
-    pub fn collection_schema(&self) -> TCResult<Option<CollectionSchema>> {
-        self.check_metadata()?;
-        match &self.state {
-            State::Collection(collection) => collection.schema().map(Some),
-            State::Chain(chain) => chain.schema().map(Some),
-            _ => Ok(None),
+    #[cfg(feature = "http-server")]
+    pub(crate) async fn encode(
+        self,
+        encode: impl FnOnce(StateView) -> BoxStream<'static, std::io::Result<bytes::Bytes>>,
+    ) -> TCResult<BoxStream<'static, std::io::Result<bytes::Bytes>>> {
+        let deadline = &self.permit.deadline;
+
+        let view = self.txn.view(self.state, deadline.deadline).await;
+        if deadline.deadline.is_expired() {
+            return Err(deadline.error());
         }
+
+        let txn = self.txn;
+        let source = encode(view?).map(move |item| {
+            let _retained = &txn;
+            item
+        });
+
+        Ok(self.permit.stream(source, std::io::Error::other))
+    }
+}
+
+impl NativeResponse {
+    fn new(state: State, txn: Arc<TxnHandle>, scope: Arc<Scope>, server: &TxnServer) -> Self {
+        let id = txn.id();
+        let deadline = scope.deadline();
+        let payload = Arc::new(ResultSlot {
+            payload: Mutex::new(deadline.is_ok().then(|| Arc::new(Payload { state, txn }))),
+            scope,
+            registration: OnceLock::new(),
+        });
+
+        if let Ok(deadline) = deadline
+            && let Some(registration) =
+                deadline.register(server, Some(id), Some(payload.scope.expiry), &payload)
+        {
+            let _ = payload.registration.set(registration);
+        }
+
+        Self { slot: payload }
+    }
+
+    /// Borrow result metadata without opening a view or taking admission.
+    pub fn inspect<T>(
+        &self,
+        inspect: impl FnOnce(&ResponseNode<'_>) -> TCResult<T>,
+    ) -> TCResult<T> {
+        let payload = self.slot.payload()?;
+        let result = self.with_node(&payload, &Cell::new(false), |node| inspect(&node));
+        self.slot.payload()?;
+        result
     }
 
     /// Convert under admission. An initial failure supplies its shared
@@ -189,206 +478,99 @@ impl BoundResponse {
         &self,
         convert: impl FnOnce(ResponseNode<'_>) -> Result<T, Box<(TCError, E)>>,
     ) -> TCResult<Result<T, E>> {
-        let (first, permit) = self.scope.acquire().await?;
-        let deadline = permit.deadline;
+        let (first, permit, payload) = self.slot.acquire().await?;
+        let scope = &self.slot.scope;
 
         let retained = Cell::new(false);
         let result = (|| {
-            self.scope.check(deadline)?;
-            self.state.check_depth()?;
-            let value = convert(ResponseNode {
-                state: &self.state,
-                scope: &self.scope,
-                retained: &retained,
-            });
+            payload.state.check_depth()?;
+            let value = self.with_node(&payload, &retained, convert);
 
-            self.scope.check(deadline)?;
+            permit.deadline.check()?;
             Ok::<_, TCError>(value)
         })();
 
-        match result {
-            Ok(Ok(value)) => {
-                if first.is_some() {
-                    if retained.get() {
-                        // Dropping the claim returns the original permit for the first cursor.
-                        self.scope.deadline(&self.scope.phase())?;
-                    } else {
-                        self.scope.finish(Projection::Complete)?;
-                    }
-                }
-
-                Ok(Ok(value))
-            }
-            Ok(Err(failure)) => {
-                let (shared, error) = *failure;
-                if first.is_some() {
-                    self.scope.finish(Projection::Failed(shared))?;
-                }
-
-                Ok(Err(error))
-            }
-            Err(error) => {
-                if first.is_some() {
-                    self.scope.finish(Projection::Failed(error.clone()))?;
-                }
-
-                Err(error)
-            }
+        match &result {
+            Ok(Ok(_)) if retained.get() => {}
+            Ok(Ok(_)) => scope.publish(first.as_ref(), Ok(()))?,
+            Ok(Err(failure)) => scope.publish(first.as_ref(), Err(failure.0.clone()))?,
+            Err(error) => scope.publish(first.as_ref(), Err(error.clone()))?,
         }
+
+        result.map(|value| value.map_err(|failure| failure.1))
     }
 
-    /// Open a typed collection stream under its response deadline and read permit.
-    pub async fn open<P: CollectionProjection>(
+    /// Open a stream from the canonical view under the response's read permit.
+    /// The adapter selects its read mode first and transfers the view's resources
+    /// to the returned stream for revocation under this response's scope.
+    pub async fn stream<T: Send + 'static>(
         &self,
-        projection: P,
-    ) -> TCResult<(Deadline, P::Metadata, CollectionStream<P::Item>)> {
-        if !matches!(&self.state, State::Collection(_) | State::Chain(_)) {
-            self.check_metadata()?;
-            return Err(TCError::bad_request("expected native collection"));
-        }
-
-        let (view, guard) = self.scope.open(Cow::Borrowed(&self.state)).await?;
-        let StateView::Collection(view) = view else {
-            return Err(TCError::internal(
-                "collection projected as a non-collection view",
-            ));
-        };
-
-        let scope = Arc::clone(&guard.scope);
-        let deadline = guard.permit.deadline;
-        let (metadata, source) = projection.project(view, move || scope.check(deadline))?;
-        let (deadline, stream) = guard.stream(source);
-        Ok((deadline, metadata, stream))
-    }
-
-    #[cfg(feature = "http-server")]
-    pub(crate) async fn encode<T, E>(
-        self,
-        encode: impl FnOnce(StateView) -> BoxStream<'static, Result<T, E>>,
-        scope_error: impl Fn(TCError) -> E + Send + 'static,
-    ) -> TCResult<impl Stream<Item = Result<T, E>> + Send + 'static>
-    where
-        T: Send + 'static,
-        E: Send + 'static,
-    {
-        let (view, guard) = self.scope.open(Cow::Owned(self.state)).await?;
-        Ok(guarded_stream(
-            encode(view),
-            guard.permit.deadline,
-            move || guard.check_active(),
-            scope_error,
-        ))
-    }
-}
-
-/// A borrowed member of a response being projected.
-#[derive(Clone, Copy)]
-pub struct ResponseNode<'a> {
-    state: &'a State,
-    scope: &'a Arc<Scope>,
-    retained: &'a Cell<bool>,
-}
-
-impl<'a> ResponseNode<'a> {
-    pub fn entries(self) -> Option<impl Iterator<Item = (&'a tc_ir::Id, Self)>> {
-        let State::Map(map) = self.state else {
-            return None;
-        };
-
-        Some(
-            map.iter()
-                .map(move |(key, state)| (key, Self { state, ..self })),
-        )
-    }
-
-    pub fn elements(self) -> Option<impl Iterator<Item = Self>> {
-        let State::Tuple(tuple) = self.state else {
-            return None;
-        };
-
-        Some(tuple.iter().map(move |state| Self { state, ..self }))
-    }
-
-    pub fn scalar(self) -> Option<&'a tc_ir::Scalar> {
-        match self.state {
-            State::Scalar(scalar) => Some(scalar),
-            _ => None,
-        }
-    }
-
-    pub fn retain_collection(self) -> Option<(CollectionType, BoundResponse)> {
-        let class = match self.state {
-            State::Collection(collection) => collection.class(),
-            State::Chain(chain) => chain.class(),
-            _ => return None,
-        };
-
-        self.retained.set(true);
-        Some((
-            class,
-            BoundResponse {
-                state: self.state.clone(),
-                scope: Arc::clone(self.scope),
-            },
-        ))
-    }
-}
-
-struct ReadGuard {
-    scope: Arc<Scope>,
-    permit: Arc<ResponsePermit>,
-}
-
-impl ReadGuard {
-    fn check_active(&self) -> TCResult<()> {
-        self.scope.txn.check_active()
-    }
-
-    fn stream<T: Send + 'static>(
-        self,
-        source: BoxStream<'static, TCResult<T>>,
-    ) -> (Deadline, BoxStream<'static, TCResult<T>>) {
-        let deadline = self.permit.deadline;
-        let stream = guarded_stream(
-            source,
+        stream: impl FnOnce(StateView, ResponseDeadline) -> TCResult<BoxStream<'static, TCResult<T>>>
+        + Send
+        + 'static,
+    ) -> TCResult<(ResponseDeadline, BoxStream<'static, TCResult<T>>)> {
+        let deadline = self.slot.scope.deadline()?;
+        let server = self.slot.server().ok_or_else(|| deadline.revoked())?;
+        let slot = Arc::clone(&self.slot);
+        let id = slot.payload()?.txn.id();
+        // Revocation releases a parked view acquisition as well as its admission.
+        revocable_future(
+            server,
+            Some(id),
             deadline,
-            move || self.check_active(),
-            std::convert::identity,
+            Some(Arc::clone(&slot.scope)),
+            async move {
+                let (first, permit, payload) = slot.acquire().await?;
+                let deadline = permit.deadline.clone();
+                let opened = async {
+                    let view = payload
+                        .txn
+                        .view(payload.state.clone(), deadline.deadline)
+                        .await?;
+
+                    let output = stream(view, deadline.clone());
+
+                    deadline.check()?;
+                    output
+                }
+                .await;
+
+                let source = slot.scope.finish(first.as_ref(), opened)?;
+                Ok((deadline, permit.stream(source, std::convert::identity)))
+            },
         )
-        .boxed();
-
-        (deadline, stream)
+        .await
     }
-}
 
-/// Own the source and its scope until the stream ends, fails, or is dropped.
-pub(crate) fn guarded_stream<T, E>(
-    source: BoxStream<'static, Result<T, E>>,
-    deadline: Deadline,
-    check_active: impl Fn() -> TCResult<()> + Send + 'static,
-    scope_error: impl Fn(TCError) -> E + Send + 'static,
-) -> impl Stream<Item = Result<T, E>> + Send + 'static
-where
-    T: Send + 'static,
-    E: Send + 'static,
-{
-    stream::try_unfold(
-        (source, check_active, scope_error),
-        move |(mut source, check_active, scope_error)| async move {
-            check_active()
-                .and_then(|()| deadline.check())
-                .map_err(&scope_error)?;
+    fn with_node<T>(
+        &self,
+        payload: &Payload,
+        retained: &Cell<bool>,
+        inspect: impl FnOnce(ResponseNode<'_>) -> T,
+    ) -> T {
+        let retain = |state: &State| {
+            let slot = &self.slot;
+            let response = if std::ptr::eq(&payload.state, state) {
+                Self {
+                    slot: Arc::clone(slot),
+                }
+            } else {
+                let deadline = slot.scope.deadline()?;
+                let server = slot.server().ok_or_else(|| deadline.revoked())?;
+                Self::new(
+                    state.clone(),
+                    Arc::clone(&payload.txn),
+                    Arc::clone(&slot.scope),
+                    &server,
+                )
+            };
 
-            let next = deadline.wait(source.try_next()).await;
-            check_active()
-                .and_then(|()| deadline.check())
-                .map_err(&scope_error)?;
+            retained.set(true);
+            Ok(response)
+        };
 
-            Ok(next
-                .map_err(&scope_error)??
-                .map(|item| (item, (source, check_active, scope_error))))
-        },
-    )
+        inspect(StateNode::new(&payload.state, &retain))
+    }
 }
 
 #[cfg(test)]

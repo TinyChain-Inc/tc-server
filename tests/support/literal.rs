@@ -22,6 +22,15 @@ async fn definition_is_exactly_one_entry() {
     let identity: Link = "/service/example/catalog/1.0.0".parse().unwrap();
     let definition = Scalar::from(Value::String("catalog".into()));
     let original = Definition(identity.clone(), definition.clone());
+    let size = original.0.get_size() + original.1.get_size();
+    original.clone().into_state(size).unwrap();
+    let error = original.clone().into_state(size - 1).unwrap_err();
+    assert_eq!(error.code(), tc_error::ErrorKind::PayloadTooLarge);
+    assert_eq!(
+        error.pressure().unwrap().resource(),
+        "/host/resource/request/body"
+    );
+
     let borrowed = encode(&original).await;
     let owned = encode(original).await;
 

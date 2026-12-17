@@ -9,11 +9,10 @@ mod trusted_installers;
 
 use config::Config;
 #[cfg(feature = "mdns")]
-use discovery::{MdnsService, advertise_ip};
-use discovery::{dedupe_peers, discover_k8s_peers, is_self, self_peer};
+use discovery::MdnsService;
+use discovery::{discover_k8s_peers, seed_peers};
 use trusted_installers::{
-    TrustedInstallerPolicy, TrustedInstallerTokenVerifier, bootstrap_trusted_installers,
-    load_trusted_installers,
+    TrustedInstallerPolicy, bootstrap_trusted_installers, load_trusted_installers,
 };
 
 #[tokio::main]
@@ -60,7 +59,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keyring =
         bootstrap_trusted_installers(KeyringActorResolver::default(), &trusted_installers)?;
 
-    let mut peers = config.peers.clone();
+    let listener = std::net::TcpListener::bind(bind)?;
+    listener.set_nonblocking(true)?;
+    let bound = listener.local_addr()?;
+    let advertised = config.advertise_ip.unwrap_or(bound.ip());
+    let advertised = (!advertised.is_unspecified()).then_some(advertised);
+    let mut peers = config.peers;
 
     #[cfg(feature = "mdns")]
     let mut mdns = if config.mdns {
@@ -70,9 +74,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if let Some(k8s_dns) = &config.k8s_dns {
-        let port = config.k8s_port.unwrap_or(bind.port());
-        let discovered = discover_k8s_peers(k8s_dns, port).await;
-        peers.extend(discovered);
+        let port = config.k8s_port.unwrap_or(bound.port());
+        peers.extend(discover_k8s_peers(k8s_dns, port, limits.execution.request_deadline).await?);
     }
 
     #[cfg(feature = "mdns")]
@@ -80,27 +83,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers.extend(mdns.discover(Duration::from_secs(2)).await?);
     }
 
-    peers = dedupe_peers(peers);
-    peers.retain(|peer| !is_self(peer, bind.ip(), config.advertise_ip, bind.port()));
-    peers = peers
-        .into_iter()
-        .map(|peer| tinychain::replication::normalize_peer(&peer))
-        .collect::<tc_error::TCResult<_>>()?;
+    let mut scheduled = std::collections::HashSet::new();
+    let local_origins = [
+        advertised,
+        Some(bound.ip()).filter(|ip| !ip.is_unspecified()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|ip| format!("http://{}", std::net::SocketAddr::new(ip, bound.port())).parse())
+    .collect::<Result<Vec<_>, _>>()?;
 
-    let listener = std::net::TcpListener::bind(bind)?;
-    listener.set_nonblocking(true)?;
-    let bound = listener.local_addr()?;
-    let self_endpoint = if peers.is_empty() {
-        None
-    } else {
-        Some(self_peer(bound, config.advertise_ip).ok_or_else(|| {
-            tc_error::TCError::bad_request(
-                "peer bootstrap requires a concrete bind or advertised IP",
-            )
-        })?)
-    };
+    let self_endpoint = seed_peers(&mut peers, &local_origins, &mut scheduled)?;
 
-    let gateway = Arc::new(tinychain::HttpGateway::new());
+    let gateway = Arc::new(tinychain::HttpGateway);
     let kernel = tinychain::Kernel::open(
         tinychain::KernelOptions {
             data_dir: &config.data_dir,
@@ -108,17 +103,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             host_id: &config.host_id,
             limits,
             actors: keyring,
-            rpc: gateway.clone(),
-            replication: gateway,
+            gateway,
+            local_origins,
             psk_keys: &config.psk_keys,
             bootstrap_required: !peers.is_empty(),
         },
-        |verifier| {
-            Arc::new(TrustedInstallerTokenVerifier::new(
-                verifier,
-                installer_policy,
-            ))
-        },
+        Some(Box::new(move |auth| installer_policy.check(auth))),
     )
     .await?;
 
@@ -126,10 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bootstrap = kernel.clone();
         let stopping = stop_bootstrap.clone();
         bootstrap_task = Some(tokio::spawn(async move {
-            let self_endpoint = tinychain::replication::normalize_peer(&self_endpoint)
-                .expect("validated self endpoint");
             let mut pending = std::collections::VecDeque::from(peers);
-            let mut attempted = std::collections::BTreeSet::new();
             let mut delay = Duration::from_millis(250);
             loop {
                 if stopping.is_cancelled() {
@@ -143,10 +130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
 
-                    if !attempted.insert(seed.clone()) {
-                        continue;
-                    }
-
                     // Keep recursive discovery and recovery futures out of the scheduler frame.
                     match bootstrap
                         .bootstrap_seed(&seed, self_endpoint.clone())
@@ -158,8 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pending.extend(
                                 discovered
                                     .into_iter()
-                                    .filter(|peer| peer != &self_endpoint)
-                                    .filter(|peer| !attempted.contains(peer)),
+                                    .filter(|peer| scheduled.insert(peer.clone())),
                             );
                         }
                         Err(error) => {
@@ -179,15 +161,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 delay = (delay * 2).min(Duration::from_secs(10));
-                attempted.clear();
                 pending.extend(failed);
             }
         }));
     }
 
     #[cfg(feature = "mdns")]
-    if let (Some(mdns), Some(advertise_ip)) = (&mut mdns, advertise_ip(bound, config.advertise_ip))
-    {
+    if let (Some(mdns), Some(advertise_ip)) = (&mut mdns, advertised) {
         match mdns.advertise(config.host_id.as_str(), advertise_ip, bound.port()) {
             Ok(()) => {}
             Err(err) => eprintln!("mdns advertise failed: {err}"),

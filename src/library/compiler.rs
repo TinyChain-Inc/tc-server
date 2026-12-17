@@ -10,7 +10,7 @@ pub(crate) struct Compiler {
     #[cfg(feature = "wasm")]
     resources: crate::HostResources,
     #[cfg(feature = "wasm")]
-    engine: Arc<wasmtime::Engine>,
+    engine: wasmtime::Engine,
     #[cfg(feature = "wasm")]
     compilations: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "wasm")]
@@ -28,7 +28,7 @@ impl Compiler {
                 .map_err(|error| TCError::internal(format!("WASM engine error: {error}")))?;
             Ok(Self {
                 resources: resources.clone(),
-                engine: Arc::new(engine),
+                engine,
                 compilations: Arc::new(tokio::sync::Semaphore::new(limits.wasm_compilations)),
                 limits: crate::wasm::WasmLimits {
                     fuel: limits.wasm_fuel_per_call,
@@ -37,6 +37,7 @@ impl Compiler {
                 },
             })
         }
+
         #[cfg(not(feature = "wasm"))]
         {
             let _ = resources;
@@ -54,24 +55,14 @@ impl Compiler {
             .wait(Arc::clone(&self.compilations).acquire_owned())
             .await?
             .map_err(|_| TCError::internal("WASM compilation admission closed"))?;
-        let engine = Arc::clone(&self.engine);
-        let module_bytes = Arc::clone(&bytes);
-        let compilation = tokio::task::spawn_blocking(move || {
-            let result = wasmtime::Module::from_binary(&engine, module_bytes.as_ref());
-            (result, permit)
-        });
 
-        let (module, _permit) = deadline
-            .wait(compilation)
-            .await?
-            .map_err(|error| TCError::internal(format!("WASM compiler task failed: {error}")))?;
-        let module = module
-            .map_err(|error| TCError::bad_request(format!("invalid WASM module: {error}")))?;
         deadline
-            .run(crate::wasm::WasmLibrary::from_module(
-                Arc::new(module),
+            .run(crate::wasm::WasmLibrary::compile(
+                self.engine.clone(),
                 bytes,
                 self.limits,
+                deadline,
+                permit,
             ))
             .await
     }

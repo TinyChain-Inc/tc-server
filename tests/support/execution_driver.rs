@@ -1,9 +1,69 @@
+use tc_collection::StorageContext;
 use tc_ir::{Cond, Map, OpDef, Scalar, TCRef};
 use tc_state::OpExecutor;
 use tc_value::Value;
 
-use crate::State;
 use super::*;
+use crate::State;
+
+impl TxnHandle {
+    pub(crate) fn restrict_deadline(mut self, deadline: crate::Deadline) -> Self {
+        self.deadline = crate::Deadline::at(self.deadline.instant().min(deadline.instant()));
+        self
+    }
+
+    pub(in crate::txn) fn test_authority(&self) -> Option<Arc<Authority>> {
+        self.protocol_claims.lock().clone()
+    }
+
+    pub(crate) fn has_claims(&self) -> bool {
+        self.protocol_claims.lock().is_some()
+    }
+
+    pub(crate) fn test_bearer(&self) -> String {
+        self.token().expect("claimed transaction").jwt().to_owned()
+    }
+
+    pub(crate) fn with_claims(&self, claims: Vec<Claim>) -> Self {
+        let mut txn = self.clone();
+        txn.auth_context = Some(Arc::new(
+            claims
+                .into_iter()
+                .fold(AuthContext::new("test"), |context, claim| {
+                    context.with_claim("test".into(), "test".into(), claim)
+                }),
+        ));
+
+        txn
+    }
+
+    pub(in crate::txn) fn with_signed_token(&self, token: SignedToken) -> tc_error::TCResult<Self> {
+        let claims = Authority::verified(self.id, Arc::new(token))?;
+        let mut txn = self.clone();
+        txn.read_only |= claims.read_only;
+        *txn.protocol_claims.lock() = Some(Arc::new(claims));
+        Ok(txn)
+    }
+
+    pub(crate) fn lock_for_test(&self) -> tc_error::TCResult<Self> {
+        self.clone().grant(
+            crate::uri::transaction_path(self.id).into(),
+            umask::USER_WRITE,
+        )
+    }
+
+    pub(crate) fn test_record_dependency(&self, target: &Link) -> TCResult<()> {
+        self.record_dependency(target)
+    }
+
+    // Protocol tests need a signed decision before delivering it to individual replicas.
+    pub(crate) fn lock_coordinator(
+        &self,
+        outcome: crate::TransactionOutcome,
+    ) -> TCResult<Option<pathlink::PathBuf>> {
+        self.select_coordinator(outcome)
+    }
+}
 
 async fn txn(name: &str) -> TxnHandle {
     let mut limits = crate::HostLimits {
@@ -197,20 +257,17 @@ async fn dropping_the_process_releases_nested_frames_and_graph_admission() {
 async fn unpublished_recovery_returns_integrity_errors_without_terminating() {
     let active = txn("recovery-error-policy").await;
     let config = crate::txn::TxnConfig::new(
-        active.server.protocol_authority().clone(),
+        Arc::new(active.server.protocol_authority().clone()),
         active.server.workspace().clone(),
         active.server.resources().clone(),
     );
 
-    let server = crate::txn::TxnServer::load(config, active.server.verifier().clone())
-        .await
-        .unwrap();
+    let server = crate::txn::TxnServer::load(config).await.unwrap();
 
     let recovery = server
         .bind_recovery(active.id(), active.kernel.clone())
         .unwrap();
 
-    assert!(recovery.recovering);
     let error = recovery.storage_error(TCError::recovery_required("unpublished stored corruption"));
     assert!(error.requires_recovery());
     assert!(!server.is_ready());
@@ -261,7 +318,7 @@ async fn empty_tree(txn: &TxnHandle) -> Box<tc_collection::btree::BTree<TxnHandl
         collection::CollectionSchema,
     };
 
-    let dir = txn.subcontext_unique().context().await.unwrap();
+    let dir = txn.create_dir().await.unwrap();
     let schema = BTreeSchema::try_from(vec![BTreeColumnSchema {
         name: "id".into(),
         dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
@@ -279,10 +336,26 @@ async fn empty_tree(txn: &TxnHandle) -> Box<tc_collection::btree::BTree<TxnHandl
     tree
 }
 
+async fn stream_rows(
+    response: &crate::kernel::NativeResponse,
+) -> TCResult<(
+    crate::kernel::ResponseDeadline,
+    futures::stream::BoxStream<'static, TCResult<Value>>,
+)> {
+    response
+        .stream(|view, _| match view {
+            tc_state::StateView::Collection(tc_collection::CollectionView::BTree(view)) => {
+                Ok(view.into_parts().1)
+            }
+            _ => panic!("expected a BTree view"),
+        })
+        .await
+}
+
 #[tokio::test]
 async fn cancelled_view_hands_admission_to_a_waiting_cursor() {
     use futures::TryStreamExt;
-    use tc_collection::{Collection, projection::Rows};
+    use tc_collection::Collection;
     use tc_ir::Transact;
 
     let name = "cancelled-initial-view";
@@ -292,38 +365,56 @@ async fn cancelled_view_hands_admission_to_a_waiting_cursor() {
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
     let writer = kernel.test_txn().await;
+    let deadline = crate::Deadline::after(std::time::Duration::from_secs(1));
     let request = kernel
-        .begin_request(crate::Method::Get, "/state", true, None)
+        .begin_request_at(deadline, crate::Method::Get, "/state", None)
         .await
         .unwrap();
 
+    let expiry = request.txn().expiry_deadline().instant();
     let tree = empty_tree(request.txn()).await;
     tree.insert_row(&writer, vec![Value::from(1_u64)])
         .await
         .unwrap();
 
-    let result = request.into_response(State::from(Collection::BTree(tree.clone())));
+    let result = request
+        .into_response(State::from(Collection::BTree(tree.clone())))
+        .into_native();
 
-    let mut waiting = std::pin::pin!(result.open(Rows));
+    let mut waiting = std::pin::pin!(stream_rows(&result));
+    let mut reopen = std::pin::pin!(stream_rows(&result));
     {
-        let mut initial = std::pin::pin!(result.open(Rows));
+        let mut initial = std::pin::pin!(stream_rows(&result));
         assert!(futures::poll!(&mut initial).is_pending());
         assert!(futures::poll!(&mut waiting).is_pending());
     }
 
-    tree.rollback(&writer.id()).await.unwrap();
-    let (_, _, rows) = waiting.await.unwrap();
-    let mut reopen = std::pin::pin!(result.open(Rows));
+    assert!(futures::poll!(&mut waiting).is_pending());
     assert!(futures::poll!(&mut reopen).is_pending());
+    tree.rollback(&writer.id()).await.unwrap();
+    let (_, rows) = waiting.await.unwrap();
+    assert!(futures::poll!(&mut reopen).is_pending());
+    tokio::time::sleep_until(deadline.instant()).await;
     drop(rows);
-    let (_, _, mut rows) = reopen.await.unwrap();
-    assert!(rows.try_next().await.unwrap().is_none());
+    let (reused, mut rows) = reopen.await.unwrap();
+    assert_eq!(reused.instant(), expiry);
     kernel.deadline().wait(kernel.shutdown()).await.unwrap();
+    assert_eq!(
+        rows.try_next().await.unwrap_err().code(),
+        tc_error::ErrorKind::Unavailable
+    );
+
+    assert!(rows.try_next().await.unwrap().is_none());
+
+    assert_eq!(
+        result.inspect(|_| Ok(())).unwrap_err().code(),
+        tc_error::ErrorKind::Unavailable,
+    );
 }
 
 #[tokio::test]
 async fn sibling_view_waits_for_initial_projection_failure() {
-    use tc_collection::{Collection, projection::Rows};
+    use tc_collection::Collection;
     use tc_ir::Transact;
 
     let name = "sibling-projection";
@@ -342,27 +433,29 @@ async fn sibling_view_waits_for_initial_projection_failure() {
 
     let deadline = crate::Deadline::after(std::time::Duration::from_millis(500));
     let request = kernel
-        .begin_request_at(deadline, crate::Method::Get, "/state", true, None)
+        .begin_request_at(deadline, crate::Method::Get, "/state", None)
         .await
         .unwrap();
 
-    let response = request.into_response(State::Tuple(vec![
-        State::from(Collection::BTree(blocked.clone())),
-        State::from(Collection::BTree(ready)),
-    ]));
+    let response = request
+        .into_response(State::Tuple(vec![
+            State::from(Collection::BTree(blocked.clone())),
+            State::from(Collection::BTree(ready)),
+        ]))
+        .into_native();
 
     let (blocked_response, ready_response) = response
         .project::<_, ()>(|root| {
-            let mut children = root.elements().unwrap();
-            let mut child = || children.next().unwrap().retain_collection().unwrap().1;
+            let mut children = root.into_elements().ok().unwrap();
+            let mut child = || children.next().unwrap().retain().unwrap();
             Ok((child(), child()))
         })
         .await
         .unwrap()
         .unwrap();
 
-    let mut first = std::pin::pin!(blocked_response.open(Rows));
-    let mut sibling = std::pin::pin!(ready_response.open(Rows));
+    let mut first = std::pin::pin!(stream_rows(&blocked_response));
+    let mut sibling = std::pin::pin!(stream_rows(&ready_response));
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut sibling).is_pending());
 
@@ -373,6 +466,89 @@ async fn sibling_view_waits_for_initial_projection_failure() {
     assert_eq!(sibling.await.err().unwrap().code(), failure.code());
     blocked.rollback(&writer.id()).await.unwrap();
     kernel.deadline().wait(kernel.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_view_releases_admission_and_transaction_activity() {
+    use std::time::Duration;
+
+    use tc_collection::Collection;
+    use tc_ir::Transact;
+
+    for (shutdown, at_capacity, name) in [
+        (false, false, "view-expiry"),
+        (false, true, "view-admission-expiry"),
+        (true, false, "view-shutdown"),
+    ] {
+        let mut limits = crate::HostLimits::default();
+        limits.ingress.in_flight_requests = 1;
+        let kernel =
+            crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits)
+                .await;
+
+        let writer = kernel.test_txn().await;
+        let tree = empty_tree(&writer).await;
+        tree.insert_row(&writer, vec![Value::from(1_u64)])
+            .await
+            .unwrap();
+
+        let deadline = crate::Deadline::after(Duration::from_millis(500));
+        let request = kernel
+            .begin_request_at(deadline, crate::Method::Get, "/state", None)
+            .await
+            .unwrap();
+
+        let id = request.txn().id();
+        let result = request
+            .into_response(State::from(Collection::BTree(tree.clone())))
+            .into_native();
+
+        let other = if at_capacity {
+            Some(kernel.admit_projection(kernel.deadline()).await.unwrap())
+        } else {
+            None
+        };
+
+        let mut opening = std::pin::pin!(stream_rows(&result));
+        assert!(futures::poll!(&mut opening).is_pending());
+
+        if shutdown {
+            kernel.deadline().wait(kernel.shutdown()).await.unwrap();
+            tree.rollback(&writer.id()).await.unwrap();
+        } else {
+            if let Some(other) = other {
+                tokio::time::sleep_until(deadline.instant()).await;
+                drop(other);
+            }
+
+            // The selected read remains unpolled through request expiry.
+            drop(kernel.admit_projection(kernel.deadline()).await.unwrap());
+            tree.rollback(&writer.id()).await.unwrap();
+            drop(writer);
+            let retry = kernel.test_txn().await;
+            retry
+                .deadline()
+                .run(tree.insert_row(&retry, vec![Value::from(1_u64)]))
+                .await
+                .unwrap();
+
+            tree.rollback(&retry.id()).await.unwrap();
+            drop(retry);
+            crate::Deadline::after(Duration::from_secs(1))
+                .wait(crate::txn::server::tests::expire_services(&kernel))
+                .await
+                .unwrap();
+
+            assert!(!kernel.test_txn_server().contains(&id));
+        }
+
+        assert_eq!(
+            opening.await.err().unwrap().code(),
+            tc_error::ErrorKind::Unavailable
+        );
+
+        kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]

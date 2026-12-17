@@ -1,11 +1,27 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use futures::FutureExt;
 use pathlink::{Link, PathLabel, path_label};
-use tc_error::ErrorKind;
+use tc_error::{ErrorKind, TCResult};
 
 use super::Participation;
+use crate::cluster::Cluster;
+
+impl<T> Cluster<T> {
+    pub(crate) async fn claim(&self, txn: &crate::TxnHandle) -> TCResult<Arc<Participation>> {
+        self.participate(txn, None).await
+    }
+
+    pub(crate) async fn enter(
+        &self,
+        txn: &crate::TxnHandle,
+    ) -> TCResult<(
+        crate::TxnHandle,
+        tokio_util::task::task_tracker::TaskTrackerToken,
+    )> {
+        txn.enter_resource(self.claim(txn).await?)
+    }
+}
 
 const FIRST: PathLabel = path_label(&["service", "test", "first", "1.0.0"]);
 
@@ -13,8 +29,8 @@ const SECOND: PathLabel = path_label(&["service", "test", "second", "1.0.0"]);
 
 fn participation() -> Participation {
     Participation::new(
-        ("owner-host".into(), "owner-actor".into()),
-        ("leader-host".into(), "leader-actor".into()),
+        Arc::new(("/owner-host".parse().unwrap(), "owner-actor".into())),
+        Arc::new(("/leader-host".parse().unwrap(), "leader-actor".into())),
     )
 }
 
@@ -22,21 +38,21 @@ fn participation() -> Participation {
 fn sealing_active_calls_prevents_late_work_and_retains_dependencies() {
     let participant = participation();
     let first = Link::from(FIRST);
-    participant.enlist(first.clone(), 2).unwrap();
+    participant.enlist(&first, 2).unwrap();
     let call = participant.admit().unwrap();
 
     let error = participant.seal().unwrap_err();
     assert_eq!(error.code(), ErrorKind::Conflict);
     assert_eq!(participant.admit().unwrap_err().code(), ErrorKind::Conflict);
     assert_eq!(
-        participant.enlist(SECOND.into(), 2).unwrap_err().code(),
+        participant.enlist(&SECOND.into(), 2).unwrap_err().code(),
         ErrorKind::Conflict
     );
 
     drop(call);
     let dependencies = BTreeSet::from([first]);
-    assert_eq!(participant.seal().unwrap(), dependencies);
-    assert_eq!(participant.seal().unwrap(), dependencies);
+    assert_eq!(*participant.seal().unwrap(), dependencies);
+    assert_eq!(*participant.seal().unwrap(), dependencies);
     assert_eq!(participant.admit().unwrap_err().code(), ErrorKind::Conflict);
 }
 
@@ -44,12 +60,12 @@ fn sealing_active_calls_prevents_late_work_and_retains_dependencies() {
 fn dependency_limit_counts_distinct_attempts() {
     let participant = participation();
     let first = Link::from(FIRST);
-    participant.enlist(first.clone(), 1).unwrap();
-    participant.enlist(first.clone(), 1).unwrap();
+    participant.enlist(&first, 1).unwrap();
+    participant.enlist(&first, 1).unwrap();
 
-    let error = participant.enlist(SECOND.into(), 1).unwrap_err();
+    let error = participant.enlist(&SECOND.into(), 1).unwrap_err();
     assert_eq!(error.code(), ErrorKind::BadRequest);
-    assert_eq!(participant.seal().unwrap(), BTreeSet::from([first]));
+    assert_eq!(*participant.seal().unwrap(), BTreeSet::from([first]));
 }
 
 #[tokio::test]
@@ -71,14 +87,19 @@ async fn completion_and_cancellation_release_call_tokens() {
 
     {
         let call = participant.admit().unwrap();
+        let write = participant.write().unwrap();
         let operation = async move {
+            let _write = write;
             let _call = call;
             futures::future::pending::<()>().await;
         };
 
         let mut operation = std::pin::pin!(operation);
         assert!(operation.as_mut().now_or_never().is_none());
+        assert!(participant.try_edit().is_err());
     }
+
+    participant.try_edit().unwrap();
 
     assert!(participant.work.lock().calls.is_empty());
 

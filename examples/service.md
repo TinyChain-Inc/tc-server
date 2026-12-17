@@ -70,7 +70,7 @@ workspace removal:
 
 ```bash
 cargo test --all-features --test two_host \
-  populated_service_join_replicates_methods_and_recovers_both_hosts
+  populated_service_join_replicates_member_writes_and_recovers_both_hosts
 ```
 
 This demonstrates healthy restart and local WAL recovery, not physical power-loss

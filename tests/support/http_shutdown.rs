@@ -3,8 +3,106 @@ use std::time::Duration;
 use hyper::{Body, Request, header, rt::Executor};
 use tower::Service;
 
-use crate::{Kernel, Method};
 use super::{KernelService, Transport};
+use crate::{Kernel, Method};
+
+impl KernelService {
+    pub(crate) async fn new(kernel: Kernel) -> Self {
+        let permit = kernel.resources().admit_connection().await.unwrap();
+        Self {
+            kernel,
+            _connection: permit,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_decision_requires_zero_payload_bytes_even_without_a_length() {
+    use hyper::StatusCode;
+
+    let kernel = crate::txn::test_kernel("decision-body").await;
+    let txn = kernel.test_txn().await;
+    kernel.test_classes().claim(&txn).await.unwrap();
+    let bearer = kernel.test_txn_server().test_decision_bearer(&txn);
+    let mut service = KernelService::new(kernel.clone()).await;
+
+    for (payload, content, expected) in [
+        (" ", "application/json", StatusCode::CONFLICT),
+        ("null", "application/json", StatusCode::CONFLICT),
+        ("x", "text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("", "text/plain", StatusCode::NO_CONTENT),
+    ] {
+        let chunks = futures::stream::iter(["", payload].map(Ok::<_, std::io::Error>));
+        for body in [Body::wrap_stream(chunks), Body::from(payload)] {
+            let request = Request::put(format!("/class?txn_id={}", txn.id()))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, content)
+                .body(body)
+                .unwrap();
+
+            assert_eq!(service.call(request).await.unwrap().status(), expected);
+        }
+    }
+
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn signed_decisions_can_complete_while_ordinary_admission_is_occupied() {
+    use hyper::StatusCode;
+
+    use crate::TransactionOutcome;
+
+    async fn host(
+        name: &str,
+        outcome: TransactionOutcome,
+    ) -> (Kernel, KernelService, Request<Body>) {
+        let mut limits = crate::HostLimits::default();
+        limits.ingress.in_flight_requests = 1;
+        let kernel =
+            crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits)
+                .await;
+
+        let txn = kernel.test_txn().await;
+        kernel.test_classes().claim(&txn).await.unwrap();
+        txn.lock_coordinator(outcome).unwrap().unwrap();
+        let request = Request::builder()
+            .method(if outcome.commits() { "PUT" } else { "DELETE" })
+            .uri(format!("/class?txn_id={}", txn.id()))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", txn.test_bearer()),
+            )
+            .body(Body::empty())
+            .unwrap();
+
+        let service = KernelService::new(kernel.clone()).await;
+        (kernel, service, request)
+    }
+
+    let (a, mut a_http, commit) = host("saturated-commit", TransactionOutcome::Commit).await;
+    let (b, mut b_http, rollback) = host("saturated-rollback", TransactionOutcome::Rollback).await;
+    let continuation = a.test_txn().await;
+    a.test_classes().claim(&continuation).await.unwrap();
+    let path = format!("/class?txn_id={}", continuation.id());
+    let slots = (
+        a.admit_projection(a.deadline()).await.unwrap(),
+        b.admit_projection(b.deadline()).await.unwrap(),
+    );
+
+    let mut waiting =
+        std::pin::pin!(a.begin_request(Method::Put, &path, Some(continuation.test_bearer()),));
+
+    // An authenticated ordinary continuation must give up the reserve while
+    // waiting for ordinary capacity.
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let (commit, rollback) = tokio::join!(a_http.call(commit), b_http.call(rollback));
+    drop(slots);
+    assert_eq!(commit.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(rollback.unwrap().status(), StatusCode::NO_CONTENT);
+    drop(waiting.await.unwrap());
+    tokio::join!(a.shutdown(), b.shutdown());
+}
 
 #[cfg(feature = "http-client")]
 #[tokio::test]
@@ -59,6 +157,19 @@ async fn enabled_http_protocols_stream_native_results_and_shutdown() {
         .unwrap();
 
         assert_eq!(value, tc_value::Value::from(42_u64));
+
+        let ambiguous = Request::get(format!("http://{address}{path}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/tbon")
+            .body(Body::from("[19,23]"))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(5), client.request(ambiguous))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response.status(), hyper::StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     stop.send(()).unwrap();
@@ -73,8 +184,17 @@ async fn enabled_http_protocols_stream_native_results_and_shutdown() {
 
 #[tokio::test]
 async fn expired_upload_releases_request_during_shutdown() {
-    let kernel = crate::txn::test_kernel("stalled-upload-drain").await;
-    let mut service = KernelService::new(kernel.clone());
+    let name = "stalled-upload-drain";
+    let mut limits = crate::HostLimits {
+        transaction_ttl: Duration::from_millis(500),
+        ..Default::default()
+    };
+
+    limits.execution.request_deadline = Duration::from_secs(10);
+    let kernel =
+        crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
+
+    let mut service = KernelService::new(kernel.clone()).await;
     let (polled, entered) = tokio::sync::oneshot::channel();
     let mut polled = Some(polled);
     let body = Body::wrap_stream(futures::stream::poll_fn(move |_| {
@@ -89,7 +209,7 @@ async fn expired_upload_releases_request_during_shutdown() {
         service.call(
             Request::builder()
                 .method("PUT")
-                .uri("/service")
+                .uri("/state")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .unwrap(),
@@ -118,11 +238,11 @@ async fn expired_upload_releases_request_during_shutdown() {
 async fn cancelling_transport_drops_unfinished_response_ownership() {
     let kernel: Kernel = crate::txn::test_kernel("stalled-response-drain").await;
     let request = kernel
-        .begin_request(Method::Get, "/state", true, None)
+        .begin_request(Method::Get, "/state", None)
         .await
         .unwrap();
 
-    let transport = Transport::new();
+    let transport = Transport::default();
     let (send, started) = tokio::sync::oneshot::channel();
     transport.execute(async move {
         let _request = request;
@@ -227,12 +347,22 @@ async fn host_response_holds_admission_until_drop_or_body_expiry() {
     let kernel =
         crate::txn::test_kernel_with_limits(name, crate::txn::test_workspace(name), limits).await;
 
-    let mut service = KernelService::new(kernel.clone());
+    let mut service = KernelService::new(kernel.clone()).await;
     let health = || {
         Request::get(crate::uri::HOST_HEALTH)
             .body(Body::empty())
             .unwrap()
     };
+
+    let id = kernel.test_txn().await.id();
+    for path in [
+        &format!("/healthz?txn_id={id}")[..],
+        "/host/metrics?txn_id=invalid",
+        "/host/public_key?key=%22a%22&KEY=%22b%22",
+    ] {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        assert_eq!(service.call(request).await.unwrap().status(), 400);
+    }
 
     let held = service.call(health()).await.unwrap();
     assert_eq!(held.status(), 200);
@@ -242,22 +372,36 @@ async fn host_response_holds_admission_until_drop_or_body_expiry() {
     let mut response = waiting.await.unwrap();
     assert_eq!(response.status(), 200);
 
-    let deadline = kernel.deadline();
-    let shutdown = kernel.shutdown();
-    tokio::pin!(shutdown);
-    assert!(futures::poll!(&mut shutdown).is_pending());
-    tokio::time::sleep_until(deadline.instant()).await;
+    // Neither expiry nor shutdown can depend on another poll from Hyper.
+    tokio::time::sleep_until(kernel.deadline().instant()).await;
+    let mut next = service.call(health()).await.unwrap();
+    assert_eq!(next.status(), 200);
+
     assert!(response.body_mut().data().await.unwrap().is_err());
     assert!(response.body_mut().data().await.is_none());
-    tokio::time::timeout(Duration::from_secs(2), shutdown)
+
+    tokio::time::timeout(Duration::from_secs(2), kernel.shutdown())
         .await
         .unwrap();
+
+    assert!(next.body_mut().data().await.unwrap().is_err());
 }
 
 #[tokio::test]
 async fn shared_request_errors_release_admission_before_shutdown() {
     let kernel = crate::txn::test_kernel("shared-http-errors").await;
-    let mut service = KernelService::new(kernel.clone());
+    let mut service = KernelService::new(kernel.clone()).await;
+    for prefix in ["", "["] {
+        let chunks =
+            futures::stream::iter([Ok(prefix), Err(std::io::Error::other("upload failed"))]);
+
+        let request = Request::get("/state")
+            .body(Body::wrap_stream(chunks))
+            .unwrap();
+
+        assert_eq!(service.call(request).await.unwrap().status(), 400);
+    }
+
     for (path, content_type, body) in [
         ("/lib", "Application/Json; charset=utf-8", "{"),
         ("/class", "application/json", "{}"),

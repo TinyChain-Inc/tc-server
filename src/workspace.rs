@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use freqfs::DirLock;
 use pathlink::Link;
 use tc_error::{TCError, TCResult};
@@ -18,7 +15,6 @@ const LAST_ALLOCATED: &str = "last_allocated";
 pub struct Workspace {
     control: DirLock<ControlFile>,
     transactions: DirLock<crate::storage::ApplicationBlock>,
-    next_temp: Arc<AtomicU64>,
 }
 
 impl Workspace {
@@ -29,7 +25,6 @@ impl Workspace {
         Self {
             control,
             transactions,
-            next_temp: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -126,33 +121,24 @@ impl Workspace {
         write_record(&self.control, LAST_ALLOCATED, ControlFile::Frontier(txn_id)).await
     }
 
-    pub(crate) async fn transaction_child(
+    pub(crate) async fn create_dir(
         &self,
         txn_id: TxnId,
-        path: &[String],
     ) -> TCResult<DirLock<crate::storage::ApplicationBlock>> {
-        let mut dir = self
+        let dir = self
             .transactions
             .write()
             .await
             .get_or_create_dir(txn_id.to_string())?;
 
-        for segment in path {
-            let child = dir.write().await.get_or_create_dir(segment.clone())?;
-            dir = child;
-        }
-
-        Ok(dir)
+        let (_, child) = dir.write().await.create_dir_unique()?;
+        Ok(child)
     }
 
     pub(crate) async fn transaction_ids(&self) -> TCResult<Vec<TxnId>> {
         let mut entries = self.transaction_entries(|id, _| Some(id)).await?;
         entries.sort();
         Ok(entries)
-    }
-
-    pub(crate) fn unique_name(&self) -> String {
-        format!("tmp-{}", self.next_temp.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) async fn remove_through(&self, cutoff: TxnId) -> TCResult<()> {

@@ -1,10 +1,40 @@
 use super::*;
 
 impl TxnServer {
+    // With a read guard on the frontier, the next reader queues behind
+    // the publisher as soon as it has requested exclusive access.
+    async fn wait_for_publication(&self) {
+        self.resources()
+            .deadline()
+            .wait(async {
+                loop {
+                    let read = self.workspace().hold_allocation_frontier();
+                    tokio::pin!(read);
+                    if futures::poll!(read).is_pending() {
+                        break;
+                    }
+
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn allocate(&self) -> TCResult<TxnId> {
+        let (id, _) = self
+            .allocate_request(self.resources().deadline(), None, &Arc::new(()))
+            .await?;
+
+        self.observe(id)?;
+        self.state.notify.notify_one();
+        Ok(id)
+    }
+
     fn observe(&self, id: TxnId) -> TCResult<()> {
         let mut inner = self.state.inner.lock();
         if inner.latest_finalized.is_none_or(|cutoff| id > cutoff) {
-            self.admit(&mut inner, id)?;
+            inner.admit(id, self.cutoff_instant(id))?;
         }
 
         Ok(())
@@ -13,27 +43,12 @@ impl TxnServer {
     pub(crate) fn test_decision_bearer(&self, txn: &TxnHandle) -> String {
         txn.lock_for_test()
             .expect("lock test transaction")
-            .raw_token()
-            .expect("decision bearer")
+            .test_bearer()
     }
 
     pub(crate) fn contains(&self, txn_id: &TxnId) -> bool {
         self.state.inner.lock().active.contains_key(txn_id)
     }
-}
-
-pub(crate) fn test_verifier(config: &TxnConfig) -> Arc<dyn TokenVerifier> {
-    let actor = rjwt::Actor::with_verifying_key(
-        config.protocol().actor_id().to_string(),
-        config.protocol().verifying_key(),
-    );
-
-    let keyring = crate::auth::KeyringActorResolver::default();
-    keyring
-        .insert(config.protocol().host().clone(), actor)
-        .expect("test protocol actor is unique");
-
-    Arc::new(crate::auth::RjwtTokenVerifier::new(Arc::new(keyring)))
 }
 
 #[tokio::test]
@@ -46,15 +61,30 @@ async fn activity_does_not_extend_the_identity_derived_expiry() {
     .await;
     let server = kernel.test_txn_server();
     let txn = kernel.test_txn().await;
-    let first = server.state.inner.lock().active[&txn.id()].expires;
+    let first = server.state.inner.lock().active[&txn.id()].cutoff;
     tokio::time::sleep(Duration::from_millis(5)).await;
     server.observe(txn.id()).unwrap();
-    assert_eq!(server.state.inner.lock().active[&txn.id()].expires, first);
+    assert_eq!(server.state.inner.lock().active[&txn.id()].cutoff, first);
     let cloned = txn.clone();
     assert!(txn.deadline().instant() <= first);
     tokio::time::sleep_until(first).await;
     assert!(txn.check_active().is_err());
     assert!(cloned.check_active().is_err());
+    let error = tc_collection::StorageContext::create_dir(&cloned)
+        .await
+        .expect_err("expired capability cannot allocate storage");
+
+    assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+
+    assert!(
+        server
+            .workspace()
+            .transaction_ids()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     assert!(
         server.contains(&txn.id()),
         "live expired ownership remains tracked"
@@ -68,20 +98,35 @@ async fn activity_does_not_extend_the_identity_derived_expiry() {
 #[tokio::test]
 async fn concurrent_allocation_persists_the_latest_identity() {
     let kernel = super::super::test_kernel("concurrent-allocation").await;
-    let (first, second) = tokio::join!(kernel.test_txn(), kernel.test_txn());
-    let latest = std::cmp::max(first.id(), second.id());
+    let txns = futures::future::join_all((0..32).map(|_| kernel.test_txn())).await;
+    let ids: std::collections::BTreeSet<_> = txns.iter().map(TxnHandle::id).collect();
+    assert_eq!(ids.len(), txns.len());
+    let latest = *ids.last().unwrap();
     let server = kernel.test_txn_server();
     let config = server.state.config.clone();
     let workspace = config.workspace().clone();
     let (_, last_allocated) = workspace.frontiers().await.expect("durable host frontier");
     assert_eq!(last_allocated, Some(latest));
     assert!(workspace.transaction_ids().await.unwrap().is_empty());
-    let restarted = TxnServer::load(config.clone(), test_verifier(&config))
-        .await
-        .unwrap();
-    let next = restarted.allocate().await.unwrap();
+    let restarted = TxnServer::load(config.clone()).await.unwrap();
+
+    let next = restarted.allocate_bootstrap().await.unwrap();
     assert!(next > latest);
     assert_eq!(workspace.frontiers().await.unwrap().1, Some(next));
+
+    // A clock regression must never issue an identity that peers would reject.
+    let future = next.timestamp().as_nanos() + Duration::from_secs(60).as_nanos() as u64;
+    for floor in [
+        TxnId::from_parts(NetworkTime::from_nanos(future), 0),
+        TxnId::from_parts(NetworkTime::from_nanos(u64::MAX), u16::MAX),
+    ] {
+        workspace.write_last_allocated(floor).await.unwrap();
+        let server = TxnServer::load(config.clone()).await.unwrap();
+
+        let error = server.allocate_bootstrap().await.unwrap_err();
+        assert_eq!(error.code(), tc_error::ErrorKind::Unavailable);
+        assert_eq!(workspace.frontiers().await.unwrap().1, Some(floor));
+    }
 }
 
 #[tokio::test]
@@ -90,19 +135,18 @@ async fn cancelled_allocation_publishes_only_after_entering_and_drains_in_progre
     let server = kernel.test_txn_server();
     let workspace = server.workspace();
     let before = workspace.frontiers().await.unwrap().1.unwrap();
-    let slot = server.state.allocation.lock().await;
-    let request = || kernel.begin_request(crate::Method::Get, "/state", true, None);
+    let request = || kernel.begin_request(crate::Method::Get, "/state", None);
 
     let mut waiting = Box::pin(request());
     assert!(futures::poll!(&mut waiting).is_pending());
     drop(waiting);
-    drop(slot);
+    tokio::task::yield_now().await;
     assert_eq!(workspace.frontiers().await.unwrap().1, Some(before));
 
     let guard = workspace.hold_allocation_frontier().await;
     let mut publishing = Box::pin(request());
     assert!(futures::poll!(&mut publishing).is_pending());
-    assert!(server.state.allocation.try_lock().is_err());
+    server.wait_for_publication().await;
     drop(publishing);
 
     let mut shutdown = Box::pin(kernel.shutdown());
@@ -137,35 +181,37 @@ async fn allocation_pressure_preserves_cutoff_backoff() {
 
     let guard = server.workspace().hold_allocation_frontier().await;
     let isolated = kernel.with_test_txn_server(server.clone());
-    let mut allocation = Box::pin(isolated.test_bind(None, None));
-    assert!(futures::poll!(&mut allocation).is_pending());
-    assert!(server.state.allocation.try_lock().is_err());
+    let mut allocations = Box::pin(futures::future::join_all(
+        (0..3).map(|_| isolated.test_bind(None, None)),
+    ));
+
+    assert!(futures::poll!(&mut allocations).is_pending());
+    server.wait_for_publication().await;
     server.defer(floor, "injected cleanup failure", "fixture");
     drop(guard);
 
-    let error = allocation
-        .await
-        .expect_err("storage pressure rejects allocation");
+    for result in allocations.await {
+        let error = result.expect_err("storage pressure rejects the whole group");
+        assert!(error.pressure().is_some());
+    }
 
-    assert!(error.pressure().is_some());
     assert!(!server.is_ready());
+
     assert_eq!(server.workspace().frontiers().await.unwrap().1, Some(floor));
 }
 
 async fn isolated_server(kernel: &crate::Kernel, workspace: crate::Workspace) -> TxnServer {
     let config = TxnConfig::new(
-        kernel.test_txn_server().protocol_authority().clone(),
+        Arc::new(kernel.test_txn_server().protocol_authority().clone()),
         workspace,
         crate::HostResources::new(crate::HostLimits {
             transaction_ttl: Duration::from_secs(60),
-            ..Default::default()
+            ..kernel.resources().limits().clone()
         })
         .unwrap(),
     );
 
-    TxnServer::load(config.clone(), test_verifier(&config))
-        .await
-        .unwrap()
+    TxnServer::load(config).await.unwrap()
 }
 
 fn owner_context(server: &TxnServer, id: TxnId) -> AuthContext {
@@ -176,7 +222,7 @@ fn owner_context(server: &TxnServer, id: TxnId) -> AuthContext {
         Duration::from_secs(60),
         authority.actor_id().to_owned(),
         crate::auth::wire_claim(crate::Claim::new(
-            crate::uri::transaction_path(id).parse().unwrap(),
+            crate::uri::transaction_path(id).into(),
             umask::USER_EXEC,
         )),
     )
@@ -196,8 +242,8 @@ async fn decisions_retain_identities_until_cutoff_without_blocking_admission() {
     let committed = isolated.test_bind(None, None).await.unwrap();
     let first = committed.id();
     kernel.test_libraries().claim(&committed).await.unwrap();
-    kernel
-        .coordinate(&committed, TransactionOutcome::Commit, false)
+    committed
+        .coordinate(TransactionOutcome::Commit)
         .await
         .unwrap();
 
@@ -209,8 +255,8 @@ async fn decisions_retain_identities_until_cutoff_without_blocking_admission() {
     assert_ne!(second, third);
     let rolled_back = isolated.test_seed_txn(second).unwrap();
     kernel.test_libraries().claim(&rolled_back).await.unwrap();
-    kernel
-        .coordinate(&rolled_back, TransactionOutcome::Rollback, false)
+    rolled_back
+        .coordinate(TransactionOutcome::Rollback)
         .await
         .unwrap();
 
@@ -271,12 +317,7 @@ async fn decisions_retain_identities_until_cutoff_without_blocking_admission() {
 
     assert!(
         isolated
-            .begin_request(
-                crate::Method::Get,
-                &format!("/host?txn_id={id}"),
-                true,
-                None
-            )
+            .begin_request(crate::Method::Get, &format!("/host?txn_id={id}"), None)
             .await
             .is_err()
     );
@@ -301,12 +342,7 @@ async fn configured_lifetime_allows_older_continuations() {
     let txn = isolated.test_bind(Some(id), Some(&auth)).await.unwrap();
     assert_eq!(txn.id(), id);
     let request = isolated
-        .begin_request(
-            crate::Method::Get,
-            &format!("/host?txn_id={id}"),
-            true,
-            None,
-        )
+        .begin_request(crate::Method::Get, &format!("/host?txn_id={id}"), None)
         .await
         .unwrap();
 
@@ -327,7 +363,7 @@ async fn only_signed_rollback_can_bind_after_work_expires() {
 
     let cutoff = UNIX_EPOCH + stamp + Duration::from_secs(63);
     let signer = server.protocol_authority();
-    let transaction: pathlink::Link = crate::uri::transaction_path(id).parse().unwrap();
+    let transaction: pathlink::Link = crate::uri::transaction_path(id).into();
     let grants = |path, mode| crate::auth::wire_claim(crate::Claim::new(path, mode));
     let owner = signer
         .sign_until(
@@ -347,12 +383,7 @@ async fn only_signed_rollback_can_bind_after_work_expires() {
 
     let target = format!("/lib?txn_id={id}");
     let unlocked = kernel
-        .begin_request(
-            crate::Method::Get,
-            &target,
-            true,
-            Some(leader.jwt().to_owned()),
-        )
+        .begin_request(crate::Method::Get, &target, Some(leader.jwt().to_owned()))
         .await;
 
     assert_eq!(
@@ -369,7 +400,7 @@ async fn only_signed_rollback_can_bind_after_work_expires() {
         .unwrap();
 
     let committed = kernel
-        .begin_request(crate::Method::Put, &target, true, Some(commit.into_jwt()))
+        .begin_request(crate::Method::Put, &target, Some(commit.into_jwt()))
         .await;
 
     assert_eq!(
@@ -389,14 +420,13 @@ async fn only_signed_rollback_can_bind_after_work_expires() {
         .begin_request(
             crate::Method::Delete,
             &target,
-            true,
             Some(rollback.jwt().to_owned()),
         )
         .await
         .unwrap();
 
     assert!(request.txn().check_active().is_err());
-    assert!(request.execute_bound(None).await.unwrap().is_none());
+    assert!(request.execute_state(None).await.unwrap().is_none());
 
     // The bearer can still be cryptographically valid at the exact cutoff.
     server
@@ -406,15 +436,10 @@ async fn only_signed_rollback_can_bind_after_work_expires() {
         .active
         .get_mut(&id)
         .unwrap()
-        .expires = Instant::now();
+        .cutoff = Instant::now();
 
     let late = kernel
-        .begin_request(
-            crate::Method::Delete,
-            &target,
-            true,
-            Some(rollback.into_jwt()),
-        )
+        .begin_request(crate::Method::Delete, &target, Some(rollback.into_jwt()))
         .await;
 
     assert_eq!(late.err().unwrap().code(), tc_error::ErrorKind::Conflict);
@@ -431,7 +456,7 @@ async fn startup_restores_transactions_and_live_admission_resumes_before_cleanup
     let second = original.allocate().await.unwrap();
     for id in [first, second] {
         workspace
-            .transaction_child(id, &[])
+            .create_dir(id)
             .await
             .unwrap()
             .sync_all()
@@ -492,16 +517,14 @@ fn finalizer_failure_terminates_process() {
             let config = kernel.test_txn_server().state.config.clone();
             // Use an independent server so the kernel's normal expiry worker
             // cannot consume the injected worker's active transactions.
-            let server = TxnServer::load(config.clone(), test_verifier(&config))
-                .await
-                .unwrap();
+            let server = TxnServer::load(config.clone()).await.unwrap();
 
             server.finish_recovery().await.unwrap();
             server.observe(txn.id()).unwrap();
             // Bootstrap may leave an earlier active identity; the worker always
             // finalizes the oldest one first.
             for active in server.state.inner.lock().active.values_mut() {
-                active.expires = Instant::now();
+                active.cutoff = Instant::now();
             }
 
             server.start_expiry(&tokio::runtime::Handle::current(), move |_| {
@@ -544,12 +567,10 @@ async fn participant_admission_during_allocation_preserves_both_identities() {
     server.finish_recovery().await.unwrap();
     let participant = kernel.test_txn().await.id();
 
-    let allocation_lock = server.state.allocation.lock().await;
     let allocation = server.allocate();
     tokio::pin!(allocation);
     assert!(futures::poll!(&mut allocation).is_pending());
     drop(isolated.test_seed_txn(participant).unwrap());
-    drop(allocation_lock);
     let allocated = allocation.await.unwrap();
     assert!(allocated > participant);
 
@@ -583,7 +604,7 @@ pub(crate) async fn expire_services(kernel: &crate::Kernel) {
 
     let server = kernel.test_txn_server();
     for active in server.state.inner.lock().active.values_mut() {
-        active.expires = Instant::now();
+        active.cutoff = Instant::now();
     }
 
     let attempts = server.state.inner.lock().active.len();
@@ -597,21 +618,19 @@ pub(crate) async fn expire_services(kernel: &crate::Kernel) {
             .await;
     }
 
-    panic!("expiry completed without the injected materialization failure");
+    assert!(server.state.inner.lock().active.is_empty());
 }
 
 #[tokio::test]
 async fn shutdown_joins_active_finalization_after_cancelled_waiter() {
     let kernel = super::super::test_kernel("drain-finalizer").await;
     let config = kernel.test_txn_server().state.config.clone();
-    let server = TxnServer::load(config.clone(), test_verifier(&config))
-        .await
-        .unwrap();
+    let server = TxnServer::load(config.clone()).await.unwrap();
 
     server.finish_recovery().await.unwrap();
     let txn = server.allocate().await.unwrap();
     for active in server.state.inner.lock().active.values_mut() {
-        active.expires = Instant::now();
+        active.cutoff = Instant::now();
     }
 
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -710,7 +729,7 @@ async fn expiry_waits_for_clones_and_closes_binding() {
         assert!(applied.lock().unwrap().is_empty());
         let target = format!("{}?txn_id={first_id}", crate::uri::HOST_ROOT);
         let error = kernel
-            .begin_request(tc_ir::Method::Get, &target, true, None)
+            .begin_request(tc_ir::Method::Get, &target, None)
             .await
             .err()
             .expect("closed transaction rejects binding");
@@ -750,14 +769,102 @@ async fn expiry_waits_for_clones_and_closes_binding() {
 
 #[tokio::test]
 async fn expiry_batches_quiescent_prefix_and_respects_active_and_unexpired_barriers() {
-    let kernel = super::super::test_kernel("batched-expiry").await;
+    use tc_collection::{
+        Collection, CollectionView, StorageContext, collection::CollectionSchema,
+        tensor::TensorSchema,
+    };
+    use tc_state::StateView;
+
+    let mut limits = crate::HostLimits::default();
+    limits.ingress.in_flight_requests = 2;
+    let kernel = super::super::test_kernel_with_limits(
+        "batched-expiry",
+        super::super::test_workspace("batched-expiry"),
+        limits,
+    )
+    .await;
+
     let server = isolated_server(&kernel, super::super::test_workspace("batched-expiry")).await;
     server.finish_recovery().await.unwrap();
-    let first = server.allocate().await.unwrap();
-    let second = server.allocate().await.unwrap();
+    let isolated = kernel.with_test_txn_server(server.clone());
+    let deadline = crate::Deadline::after(Duration::from_secs(2));
+    let request = isolated
+        .begin_request_at(deadline, crate::Method::Get, "/state", None)
+        .await
+        .unwrap();
+
+    let first = request.txn().id();
+    let dir = request.txn().create_dir().await.unwrap();
+    let schema = TensorSchema::new(
+        tc_value::NumberType::Float(number_general::FloatType::F64),
+        vec![2].into(),
+        None,
+    )
+    .unwrap();
+
+    let Collection::Tensor(tensor) =
+        Collection::<TxnHandle>::create(dir, CollectionSchema::Tensor(schema))
+            .await
+            .unwrap()
+    else {
+        unreachable!()
+    };
+
+    let computed = crate::State::from(Collection::from(tensor.abs(first).await.unwrap()));
+    let root = request
+        .into_response(crate::State::Tuple(vec![computed]))
+        .into_native();
+
+    let child = root
+        .project::<_, ()>(|node| {
+            Ok(node
+                .into_elements()
+                .ok()
+                .unwrap()
+                .next()
+                .unwrap()
+                .retain()
+                .unwrap())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (_, mut reader) = child
+        .stream(|view, deadline| {
+            let StateView::Collection(CollectionView::Tensor(view)) = view else {
+                panic!("expected a Tensor view");
+            };
+
+            Ok(view.into_elements(move || deadline.check()).into_elements())
+        })
+        .await
+        .unwrap();
+
+    let request = isolated
+        .begin_request_at(deadline, crate::Method::Get, "/state", None)
+        .await
+        .unwrap();
+
+    let second = request.txn().id();
+    let second_expiry = request.txn().expiry_deadline();
+    let bytes: Arc<[u8]> = Arc::new([7]);
+    let weak = Arc::downgrade(&bytes);
+    let unprojected = request
+        .into_response(crate::State::from(tc_value::Value::Bytes(bytes)))
+        .into_native();
+
+    let full = isolated.admit_projection(deadline).await.unwrap();
+    let read = || unprojected.project::<_, ()>(|_| Ok(()));
+    let mut capacity_waiter = std::pin::pin!(read());
+    assert!(futures::poll!(&mut capacity_waiter).is_pending());
+    let mut sibling_waiter = std::pin::pin!(read());
+    assert!(futures::poll!(&mut sibling_waiter).is_pending());
+    // A parked capacity waiter may already have a semaphore reservation.
+    drop(full);
+
     let middle = server.allocate().await.unwrap();
     let last = server.allocate().await.unwrap();
-    let isolated = kernel.with_test_txn_server(server.clone());
     let active = isolated.test_seed_txn(middle).unwrap();
     let now = Instant::now() + Duration::from_secs(120);
     let applied = std::sync::Mutex::new(Vec::new());
@@ -771,10 +878,59 @@ async fn expiry_batches_quiescent_prefix_and_respects_active_and_unexpired_barri
         std::future::ready(Ok(()))
     };
 
-    server.expire_due(now, &finalize).await;
+    // Release idle results while an earlier capability blocks canonical finalization.
+    let held = isolated.test_seed_txn(first).unwrap();
+    let mut expiry = std::pin::pin!(server.expire_due(now, &finalize));
+    assert!(futures::poll!(&mut expiry).is_pending());
+
+    assert_eq!(
+        unprojected
+            .inspect(|node| {
+                assert!(node.collection_schema()?.is_none());
+                server.expire_results_at(deadline.instant());
+                Ok(())
+            })
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::Unavailable
+    );
+
+    assert!(weak.upgrade().is_none());
+    let first_slot = isolated.admit_projection(deadline).await.unwrap();
+    let second_slot = isolated.admit_projection(deadline).await.unwrap();
+    drop((first_slot, second_slot));
+    assert!(
+        child
+            .inspect(|node| node.collection_schema().map(|schema| schema.is_some()))
+            .unwrap()
+    );
+
+    assert!(server.expire_results_at(second_expiry.instant()).is_none());
+    assert!(futures::poll!(&mut expiry).is_pending());
+    assert!(applied.lock().unwrap().is_empty());
+    assert!(
+        matches!(futures::StreamExt::next(&mut reader).await, Some(Err(error)) if error.code() == tc_error::ErrorKind::Conflict)
+    );
+
+    for response in [&root, &child] {
+        assert_eq!(
+            response.inspect(|_| Ok(())).unwrap_err().code(),
+            tc_error::ErrorKind::Conflict
+        );
+    }
+
+    drop(held);
+    isolated.deadline().wait(expiry).await.unwrap();
     assert_eq!(*applied.lock().unwrap(), vec![second]);
     assert!(!server.contains(&first));
     assert!(!server.contains(&second));
+    for error in [
+        capacity_waiter.await.unwrap_err(),
+        sibling_waiter.await.unwrap_err(),
+    ] {
+        assert_eq!(error.code(), tc_error::ErrorKind::Unavailable);
+    }
+
     assert!(server.contains(&middle));
     assert!(server.contains(&last));
     assert!(isolated.test_seed_txn(first).is_err());
@@ -787,7 +943,7 @@ async fn expiry_batches_quiescent_prefix_and_respects_active_and_unexpired_barri
         .active
         .get_mut(&last)
         .unwrap()
-        .expires = now + Duration::from_secs(60);
+        .cutoff = now + Duration::from_secs(60);
 
     server.expire_due(now, &finalize).await;
     assert_eq!(*applied.lock().unwrap(), vec![second, middle]);
@@ -813,7 +969,7 @@ async fn batched_cleanup_backoff_is_owned_by_the_oldest_retained_identity() {
     let last = server.allocate().await.unwrap();
     let now = Instant::now();
     for active in server.state.inner.lock().active.values_mut() {
-        active.expires = now;
+        active.cutoff = now;
         active.calls.close();
     }
 

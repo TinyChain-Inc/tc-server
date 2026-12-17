@@ -51,6 +51,12 @@ fn entry(name: &str, routes: &[&str]) -> (Link, Vec<u8>) {
 
 #[tokio::test]
 async fn loads_literal_definition_and_executes_its_bound_export() {
+    let (_, duplicate) = entry("wasm", &["answer", "answer"]);
+    assert!(matches!(
+        super::decode_entry(duplicate).await,
+        Err(error) if error.code() == ErrorKind::BadRequest
+    ));
+
     let (identity, entry) = entry("wasm", &["answer"]);
     let response = b"42";
     let entry_result = (entry.len() as i64) << 32;
@@ -70,7 +76,7 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
         wat_bytes(response),
     );
 
-    let resources = crate::HostResources::default();
+    let resources = crate::HostResources::new(crate::HostLimits::default()).unwrap();
     let compiler = crate::library::compiler::Compiler::new(&resources).unwrap();
     let library = compiler
         .module(
@@ -82,14 +88,6 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
 
     assert_eq!(library.identity(), &identity);
     let txn = crate::txn::test_txn("wasm-literal").await;
-    let txn_id = txn.id().to_string();
-    let output = library
-        .call_route(0, txn_id.as_bytes(), &[], txn.deadline())
-        .await
-        .expect("execute bound export");
-
-    assert_eq!(output, response);
-
     let answer = PathBuf::from(path_label(&["answer"]));
     let missing = PathBuf::from(path_label(&["missing"]));
     let value = library.get(&txn, &answer, Scalar::default()).await.unwrap();
@@ -138,6 +136,16 @@ async fn loads_literal_definition_and_executes_its_bound_export() {
 
         assert_eq!(error.code(), ErrorKind::Internal, "missing export {export}");
     }
+
+    let wrong_abi = wat.replace("(param i32 i32 i32 i32)", "(param i32)");
+    let result = compiler
+        .module(
+            Arc::from(wat::parse_str(wrong_abi).unwrap()),
+            resources.deadline(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(error) if error.code() == ErrorKind::BadRequest));
 }
 
 #[tokio::test]
@@ -171,10 +179,11 @@ async fn fuel_stops_a_nonterminating_guest_and_the_instance_recovers() {
         .expect("compile looping Library");
 
     let txn = crate::txn::test_txn("wasm-fuel").await;
+    let answer = PathBuf::from(path_label(&["answer"]));
     let recovered = PathBuf::from(path_label(&["recovered"]));
     let recovered = library.route(&recovered).unwrap().get().unwrap();
     let error = library
-        .call_route(1, txn.id().to_string().as_bytes(), &[], txn.deadline())
+        .get(&txn, &answer, Scalar::default())
         .await
         .expect_err("fuel must stop the guest");
 
@@ -183,7 +192,7 @@ async fn fuel_stops_a_nonterminating_guest_and_the_instance_recovers() {
     assert_eq!(Value::opt_cast_from(value), Some(Value::from(42_u64)));
 
     let second = library
-        .call_route(1, txn.id().to_string().as_bytes(), &[], txn.deadline())
+        .get(&txn, &answer, Scalar::default())
         .await
         .expect_err("the recreated instance is bounded too");
 
@@ -214,11 +223,15 @@ async fn rejects_a_negative_guest_result_before_allocating() {
 
     let txn = crate::txn::test_txn("wasm-negative-result").await;
     let error = library
-        .call_route(0, txn.id().to_string().as_bytes(), &[], txn.deadline())
+        .get(
+            &txn,
+            &PathBuf::from(path_label(&["answer"])),
+            Scalar::default(),
+        )
         .await
         .expect_err("negative result length");
 
-    assert!(error.to_string().contains("negative WASM length"));
+    assert_eq!(error.code(), ErrorKind::BadRequest);
 }
 
 #[tokio::test]
@@ -246,14 +259,15 @@ async fn rejects_oversized_results_and_guest_memory() {
 
     let txn = crate::txn::test_txn("wasm-result-limit").await;
     let error = library
-        .call_route(0, txn.id().to_string().as_bytes(), &[], txn.deadline())
+        .get(
+            &txn,
+            &PathBuf::from(path_label(&["answer"])),
+            Scalar::default(),
+        )
         .await
         .expect_err("result limit");
 
-    assert!(
-        error.to_string().contains("1024-byte limit")
-            || error.to_string().contains("256-byte limit")
-    );
+    assert_eq!(error.code(), ErrorKind::BadRequest);
 
     let oversized_memory = r#"(module
         (memory (export "memory") 2)
